@@ -1,4 +1,4 @@
-# @luxalgo/vela-ui 0.4.5
+# @luxalgo/vela-ui 0.4.6
 
 > The component kit of Vela: one file per component, Zag state machines for behavior, CSS in
 > cascade layers over design tokens, and one typed theme config.
@@ -26,12 +26,28 @@ installed, or install them from the repository with `npx skills add LuxAlgo/Vela
   settings, part CSS and the cascade layers.
 - [What to change, and where](docs/what-to-change.md): one table, a kind of change per row.
 - [Writing a component](docs/writing-a-component.md): the one-file shape and its rules.
+- [AI components](docs/ai-components.md): the `ai-*` components of a chat with a model, and
+  how streaming, untrusted text and logos are handled.
 - Plain CSS themes: `dist/themes/dark.css`, `dist/themes/light.css`.
 - Command line: `npx @luxalgo/vela-ui add <component>` prints its import, `--source` copies it
   as a component of the project's own, `check` validates the project (see README.md).
 
 ## Components
 
+- createAiActions (`@luxalgo/vela-ui/ai-actions`): AiActions: the row of small buttons under a message (copy, retry, rate): bare icon buttons, each named by a tooltip.
+- createAiAttachments (`@luxalgo/vela-ui/ai-attachments`): AiAttachments: the files of a message or of a prompt being written, and the documents a response cites.
+- createAiCodeBlock (`@luxalgo/vela-ui/ai-code-block`): AiCodeBlock: a block of code under a header that names its language and holds a copy button (Zag's clipboard machine: the button shows a check for a moment after a press).
+- createAiConversation (`@luxalgo/vela-ui/ai-conversation`): AiConversation: the scrolling column of a chat.
+- createAiLoader (`@luxalgo/vela-ui/ai-loader`): AiLoader: three dots pulsing in turn, shown where a response will appear between the moment a prompt is sent and its first word.
+- createAiMessage (`@luxalgo/vela-ui/ai-message`): AiMessage: one turn of a conversation.
+- createAiModelSelector (`@luxalgo/vela-ui/ai-model-selector`): AiModelSelector: picks the model a prompt goes to.
+- createAiPromptInput (`@luxalgo/vela-ui/ai-prompt-input`): AiPromptInput: where a prompt is written and sent.
+- createAiReasoning (`@luxalgo/vela-ui/ai-reasoning`): AiReasoning: a model's thinking, folded under a line that says what it is doing.
+- createAiResponse (`@luxalgo/vela-ui/ai-response`): AiResponse: a model's markdown answer, rendered as it streams.
+- createAiShimmer (`@luxalgo/vela-ui/ai-shimmer`): AiShimmer: a line of text with a highlight sweeping across it, for work in progress that has words ("Thinking…", "Searching the web").
+- createAiSources (`@luxalgo/vela-ui/ai-sources`): AiSources: the pages a response drew on, folded under a line that counts them ("Used 3 sources").
+- createAiSuggestions (`@luxalgo/vela-ui/ai-suggestions`): AiSuggestions: prompts a user can send with one press, as a row of pills that scrolls sideways when it runs out of room (`wrap` lets it take more lines instead).
+- createAiTool (`@luxalgo/vela-ui/ai-tool`): AiTool: one call a model made to a tool, as a card that folds: a header with the tool's name and where the call stands (pending, running, completed, error), over the parameters it was called with and what it returned.
 - createBadge (`@luxalgo/vela-ui/badge`): Badge: a short status label, or a round count.
 - createBarChart (`@luxalgo/vela-ui/bar-chart`): BarChart: vertical bars around a zero line with a hover readout (daily P&L, a distribution), in the profit tone above zero and the loss tone below unless a bar names its own; optionally a value axis with gridlines and a title, slanted labels, and dashed markers.
 - createButton (`@luxalgo/vela-ui/button`): Button: a <button> with optional icons and key caps before and after its text (`↵ Open`, `Esc Close` in a picker's footer).
