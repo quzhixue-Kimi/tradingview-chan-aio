@@ -6,22 +6,23 @@ import type { OhlcvBar } from "./market-session";
  * 目前只用于 3 分钟周期；datafeed.ts 在 resolution === "3" 时调用本文件。
  *
  * 协议（服务端 tv-ws-server）：
- *   -> {"action":"subscribe","symbol":"NASDAQ:QQQ","resolution":"3","count":500}
- *   <- {"type":"subscribed", ...}
- *   <- {"type":"history","symbol","resolution","bars":[...升序...]}
- *   <- {"type":"bar","symbol","resolution","bar":{...}}   // 最新一根，time 相同则覆盖
- *   <- {"type":"status","status":"reconnecting","symbol"}
+ *   -> {"action":"subscribe","symbol":"SPY","resolution":"3","count":500}
+ *   <- {"type":"subscribed","symbol":"AMEX:SPY","resolution":"3"}
+ *   <- {"type":"history","symbol":"AMEX:SPY","resolution","bars":[...升序...]}
+ *   <- {"type":"bar","symbol":"AMEX:SPY","resolution","bar":{...}}   // 最新一根，time 相同则覆盖
+ *   <- {"type":"status","status":"reconnecting","symbol":"AMEX:SPY"}
  *   <- {"type":"error","code","message","symbol"?}
  *   -> {"action":"ping"} / <- {"type":"pong"}
- *   -> {"action":"unsubscribe","symbol","resolution"}
+ *   -> {"action":"unsubscribe","symbol":"SPY","resolution"}
+ *
+ * 只把股票代码发给服务端，由服务端决定交易所（SPY -> AMEX，QQQ -> NASDAQ）。
+ * 回包里的 symbol 是解析后的完整写法，本地 key 仍用纯代码，例如 "SPY|3"。
  *
  * 注意：process.env.NEXT_PUBLIC_* 必须按字面写，才会在 `bun run build` 时被内联。
  */
 
 const TV_WS_URL = process.env.NEXT_PUBLIC_TV_WS_URL ?? "";
 const TV_WS_TOKEN = process.env.NEXT_PUBLIC_TV_WS_TOKEN ?? "";
-
-const DEFAULT_EXCHANGE = "NASDAQ";
 
 const MAX_HISTORY_COUNT = 1000;
 const DEFAULT_HISTORY_COUNT = 500;
@@ -75,6 +76,7 @@ type RealtimeSub = {
 };
 
 type KeyMeta = {
+  /** 发给服务端的纯代码，例如 "SPY" */
   symbol: string;
   resolution: string;
   count: number;
@@ -92,7 +94,7 @@ let lastMessageAt = 0;
 let authFailed = false;
 let configErrorLogged = false;
 
-/** key = "NASDAQ:QQQ|3" */
+/** key = "SPY|3"。交易所由服务端解析，本地不拼 NASDAQ/AMEX。 */
 const pending = new Map<string, PendingHistory[]>();
 const realtimeSubs = new Map<string, RealtimeSub>();
 const keyMeta = new Map<string, KeyMeta>();
@@ -102,17 +104,63 @@ const serverKeys = new Set<string>();
 const lastBarTime = new Map<string, number>();
 /** 服务端 TradingView 侧重连过，下次 history 到达时要通知图表重拉 */
 const needsReset = new Set<string>();
+/**
+ * 服务端回包里的完整 symbol -> 本地 key。
+ * 例如 "AMEX:SPY|3" -> "SPY|3"。重连后清空，等下一次 subscribed 再填。
+ */
+const serverKeyToLocal = new Map<string, string>();
 
 // ---------------------------------------------------------------- helpers
 
-function toFullSymbol(ticker: string): string {
-  const upper = ticker.trim().toUpperCase();
+/**
+ * 只保留股票代码。图表可能给出 "NASDAQ:SPY" 或 "SPY"，发给服务端的都是 "SPY"。
+ */
+function toTicker(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  const bare = upper.includes(":") ? (upper.split(":").at(-1) ?? upper) : upper;
 
-  return upper.includes(":") ? upper : `${DEFAULT_EXCHANGE}:${upper}`;
+  return bare;
 }
 
 function makeKey(symbol: string, resolution: string): string {
-  return `${symbol}|${resolution}`;
+  return `${toTicker(symbol)}|${resolution}`;
+}
+
+function getServerSymbolKey(serverSymbol: string, resolution: string): string {
+  return `${serverSymbol.trim().toUpperCase()}|${resolution}`;
+}
+
+/**
+ * 回包 symbol 可能是服务端解析后的 "AMEX:SPY"，也可能还是纯代码。
+ * 优先用 subscribed 时记下的映射；没有映射时按代码匹配当前需要的 key。
+ */
+function resolveLocalKey(serverSymbol: string, resolution: string): string | null {
+  const mapped = serverKeyToLocal.get(getServerSymbolKey(serverSymbol, resolution));
+
+  if (mapped && keyMeta.has(mapped)) {
+    return mapped;
+  }
+
+  const ticker = toTicker(serverSymbol);
+  const wanted = makeKey(ticker, resolution);
+
+  if (keyMeta.has(wanted)) {
+    return wanted;
+  }
+
+  const matches = [...keyMeta.entries()].filter(
+    ([, meta]) => meta.symbol === ticker && meta.resolution === resolution,
+  );
+
+  return matches.length === 1 ? matches[0][0] : null;
+}
+
+function rememberServerSymbol(
+  serverSymbol: string,
+  resolution: string,
+  localKey: string,
+): void {
+  serverKeyToLocal.set(getServerSymbolKey(serverSymbol, resolution), localKey);
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -234,12 +282,42 @@ function subscribeOnServer(key: string, force = false): void {
 
 // ---------------------------------------------------------------- message handling
 
+function handleSubscribed(message: TvServerMessage): void {
+  if (!message.symbol || !message.resolution) {
+    return;
+  }
+
+  const key = resolveLocalKey(message.symbol, message.resolution);
+
+  if (!key) {
+    console.warn(`${LOG} subscribed for unknown symbol`, message);
+    return;
+  }
+
+  rememberServerSymbol(message.symbol, message.resolution, key);
+  console.info(`${LOG} subscribed`, {
+    key,
+    serverSymbol: message.symbol,
+    resolution: message.resolution,
+  });
+}
+
 function handleHistory(message: TvServerMessage): void {
   if (!message.symbol || !message.resolution || !message.bars) {
     return;
   }
 
-  const key = makeKey(message.symbol, message.resolution);
+  const key = resolveLocalKey(message.symbol, message.resolution);
+
+  if (!key) {
+    console.warn(`${LOG} history for unknown symbol`, {
+      symbol: message.symbol,
+      resolution: message.resolution,
+    });
+    return;
+  }
+
+  rememberServerSymbol(message.symbol, message.resolution, key);
 
   const bars = message.bars
     .map(toBar)
@@ -291,7 +369,14 @@ function handleBar(message: TvServerMessage): void {
     return;
   }
 
-  const key = makeKey(message.symbol, message.resolution);
+  const key = resolveLocalKey(message.symbol, message.resolution);
+
+  if (!key) {
+    return;
+  }
+
+  rememberServerSymbol(message.symbol, message.resolution, key);
+
   const bar = toBar(message.bar);
 
   if (!Number.isFinite(bar.time)) {
@@ -325,8 +410,37 @@ function handleBar(message: TvServerMessage): void {
   }
 }
 
+function keysForServerSymbol(serverSymbol: string): string[] {
+  const wanted = new Set<string>();
+
+  for (const [serverKey, localKey] of serverKeyToLocal) {
+    const [symbol, resolution] = serverKey.split("|");
+    if (
+      symbol &&
+      resolution &&
+      toTicker(symbol) === toTicker(serverSymbol)
+    ) {
+      wanted.add(localKey);
+    }
+  }
+
+  if (wanted.size > 0) {
+    return [...wanted];
+  }
+
+  const ticker = toTicker(serverSymbol);
+
+  return [...keyMeta.entries()]
+    .filter(([, meta]) => meta.symbol === ticker)
+    .map(([key]) => key);
+}
+
 function handleMessage(message: TvServerMessage): void {
   switch (message.type) {
+    case "subscribed":
+      handleSubscribed(message);
+      return;
+
     case "history":
       handleHistory(message);
       return;
@@ -339,10 +453,8 @@ function handleMessage(message: TvServerMessage): void {
       console.info(`${LOG} status`, message);
 
       if (message.status === "reconnecting" && message.symbol) {
-        const prefix = `${message.symbol}|`;
-
-        for (const key of neededKeys()) {
-          if (key.startsWith(prefix)) {
+        for (const key of keysForServerSymbol(message.symbol)) {
+          if (neededKeys().has(key)) {
             needsReset.add(key);
           }
         }
@@ -359,10 +471,12 @@ function handleMessage(message: TvServerMessage): void {
         return;
       }
 
-      const prefix = message.symbol ? `${message.symbol}|` : null;
+      const affected = message.symbol
+        ? new Set(keysForServerSymbol(message.symbol))
+        : null;
 
       rejectPending(
-        (key) => (prefix ? key.startsWith(prefix) : true),
+        (key) => (affected ? affected.has(key) : true),
         new Error(message.message ?? `TV WS error: ${message.code ?? ""}`),
       );
 
@@ -370,7 +484,7 @@ function handleMessage(message: TvServerMessage): void {
     }
 
     default:
-      // subscribed / unsubscribed / pong 无需处理
+      // unsubscribed / pong 无需处理
       return;
   }
 }
@@ -448,6 +562,7 @@ function createSocket(): WebSocket {
     startHeartbeat();
 
     serverKeys.clear();
+    serverKeyToLocal.clear();
 
     for (const key of neededKeys()) {
       subscribeOnServer(key, true);
@@ -486,6 +601,7 @@ function createSocket(): WebSocket {
     }
 
     serverKeys.clear();
+    serverKeyToLocal.clear();
 
     console.warn(`${LOG} closed`, {
       code: event.code,
@@ -593,6 +709,11 @@ function scheduleCleanup(): void {
         keyMeta.delete(key);
         lastBarTime.delete(key);
         needsReset.delete(key);
+        for (const [serverKey, localKey] of serverKeyToLocal) {
+          if (localKey === key) {
+            serverKeyToLocal.delete(serverKey);
+          }
+        }
       }
     }
 
@@ -639,7 +760,7 @@ export function fetchTvHistory(
     return Promise.reject(new Error("Missing NEXT_PUBLIC_TV_WS_URL"));
   }
 
-  const symbol = toFullSymbol(ticker);
+  const symbol = toTicker(ticker);
   const key = makeKey(symbol, resolution);
 
   const requested = Math.min(
@@ -700,7 +821,7 @@ export function subscribeTvBars(
 ): void {
   unsubscribeTvBars(subscriberUID);
 
-  const symbol = toFullSymbol(ticker);
+  const symbol = toTicker(ticker);
   const key = makeKey(symbol, resolution);
 
   if (!keyMeta.has(key)) {
