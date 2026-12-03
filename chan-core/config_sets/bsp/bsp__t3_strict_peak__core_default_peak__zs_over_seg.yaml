@@ -1,0 +1,56 @@
+name: bsp__t3_strict_peak__core_default_peak__zs_over_seg
+limit: 12000
+description: 买卖点覆盖：基于单一完整三层代表组合扩展买卖点场景。 买卖点三类覆盖：只保留 3a/3b，覆盖 strict_bsp3 与跨中枢数量限制。
+chan_config:
+  trigger_step: true
+  skip_step: 0
+  print_warning: false
+  print_err_time: true
+  bi_algo: normal
+  bi_strict: true
+  bi_fx_check: strict
+  gap_as_kl: false
+  bi_end_is_peak: true
+  bi_allow_sub_peak: true
+  seg_algo: chan
+  left_seg_method: peak
+  zs_combine: true
+  zs_combine_mode: zs
+  one_bi_zs: false
+  zs_algo: over_seg
+  divergence_rate: .inf
+  min_zs_cnt: 1
+  bsp1_only_multibi_zs: true
+  max_bs2_rate: 0.9999
+  macd_algo: peak
+  bs1_peak: true
+  bs_type:
+  - 3a
+  - 3b
+  bsp2_follow_1: true
+  bsp3_follow_1: true
+  bsp3_peak: true
+  bsp2s_follow_2: false
+  max_bsp2s_lv: null
+  strict_bsp3: true
+  bsp3a_max_zs_cnt: 2
+  divergence_rate-seg: .inf
+  min_zs_cnt-seg: 1
+  bsp1_only_multibi_zs-seg: false
+  max_bs2_rate-seg: 0.9999
+  macd_algo-seg: slope
+  bs1_peak-seg: true
+  bs_type-seg:
+  - '1'
+  - 1p
+  - '2'
+  - 2s
+  - 3a
+  - 3b
+  bsp2_follow_1-seg: true
+  bsp3_follow_1-seg: true
+  bsp3_peak-seg: false
+  bsp2s_follow_2-seg: false
+  max_bsp2s_lv-seg: null
+  strict_bsp3-seg: false
+  bsp3a_max_zs_cnt-seg: 1

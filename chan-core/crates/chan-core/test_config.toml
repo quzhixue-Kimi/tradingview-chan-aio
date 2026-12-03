@@ -1,0 +1,13 @@
+save_data = false 
+compare_klc = true 
+compare_bi = true
+compare_seg = true
+compare_segseg = true
+compare_zs = true
+compare_bsp = true 
+compare_segzs = true
+compare_segbsp = true
+limit = 10000
+tail_count = 6
+force_batch = false
+base_path = "../chan-core"

@@ -1,0 +1,41 @@
+# Rust 构建产物体积大，不纳入版本库。
+**/target/
+test_data/
+# macOS 系统元数据不纳入版本库。
+.DS_Store
+
+# Python 字节码缓存不纳入版本库。
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 本地 Python 环境不纳入版本库。
+.venv/
+venv/
+
+# 回归脚本生成的日志、缓存与文档中间产物不纳入版本库。
+/logs/
+/test_data_cache/
+/test_data/data_format.md
+
+# 本地临时目录不纳入版本库。
+tmp/
+/.regression_tmp/
+
+# Rust 回测临时虚拟环境不纳入版本库。
+/.tmp-rust-regression-venv/
+
+# Python 回归临时虚拟环境与生成物不纳入版本库。
+/.tmp-python-regression-venv/
+/test_data/chan_config.yaml
+/test_data/python_*.csv
+
+# 本地 example/perf 运行配置不纳入版本库。
+/config_demo.toml
+/config_demo.yaml

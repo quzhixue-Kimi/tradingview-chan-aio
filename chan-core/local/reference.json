@@ -1,0 +1,12 @@
+{
+  "asset": "chan-core-appleman@tg26048-20260605",
+  "cli_sha256": {
+    "multi_chan_snapshot_runner.rs": "be526b216157fbe95671c51fe14d7fa59417a4d8f10fe48c9110fde8cace7f41",
+    "multi_snapshot_perf.rs": "257755e4cf44f4649f041d374475062888a9d4b99e2efd50b8a4e3a65797bcb3",
+    "persist_restore_runner.rs": "ad1102809fee65bbafaebf30c1235c6015e0fefb4ad6ea095c3b248f470fd10c",
+    "single_chan_snapshot_runner.rs": "c8e24ae7da0048c24d2010991656876e79c2405a0561a37879534ab07887d92f"
+  },
+  "git_commit": "06d1d043888329f93beac2f4f54b970296362da9",
+  "git_path": "vendor/chan-core-appleman/tg26048-20260605",
+  "source_sha256": "b34d8f41bbe639e588288eb857b002de0587aec9308f3c63ff7818db955bcd69"
+}

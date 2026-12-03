@@ -1,0 +1,60 @@
+name: core__strict_off__fx_half__gap_on__end_peak_off__sub_peak_off__left_peak
+limit: 10000
+description: 核心矩阵：全量覆盖笔配置（bi_algo 固定 normal）并叠加线段 left_seg_method。
+chan_config:
+  trigger_step: true
+  skip_step: 0
+  print_warning: false
+  print_err_time: true
+  bi_algo: normal
+  bi_strict: false
+  bi_fx_check: half
+  gap_as_kl: true
+  bi_end_is_peak: false
+  bi_allow_sub_peak: false
+  seg_algo: chan
+  left_seg_method: peak
+  zs_combine: true
+  zs_combine_mode: zs
+  one_bi_zs: false
+  zs_algo: normal
+  divergence_rate: .inf
+  min_zs_cnt: 1
+  bsp1_only_multibi_zs: true
+  max_bs2_rate: 0.9999
+  macd_algo: peak
+  bs1_peak: true
+  bs_type:
+  - '1'
+  - 1p
+  - '2'
+  - 2s
+  - 3a
+  - 3b
+  bsp2_follow_1: true
+  bsp3_follow_1: true
+  bsp3_peak: false
+  bsp2s_follow_2: false
+  max_bsp2s_lv: null
+  strict_bsp3: false
+  bsp3a_max_zs_cnt: 1
+  divergence_rate-seg: .inf
+  min_zs_cnt-seg: 1
+  bsp1_only_multibi_zs-seg: false
+  max_bs2_rate-seg: 0.9999
+  macd_algo-seg: slope
+  bs1_peak-seg: true
+  bs_type-seg:
+  - '1'
+  - 1p
+  - '2'
+  - 2s
+  - 3a
+  - 3b
+  bsp2_follow_1-seg: true
+  bsp3_follow_1-seg: true
+  bsp3_peak-seg: false
+  bsp2s_follow_2-seg: false
+  max_bsp2s_lv-seg: null
+  strict_bsp3-seg: false
+  bsp3a_max_zs_cnt-seg: 1

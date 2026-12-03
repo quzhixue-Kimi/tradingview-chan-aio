@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "crates/chan-core",
+    "crates/chan-tools",
+    "crates/chan-core-py",
+]
+default-members = ["crates/chan-core"]
+resolver = "2"

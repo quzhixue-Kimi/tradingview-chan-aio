@@ -1,0 +1,28 @@
+{
+  "description": "chan-core 正式回归配置矩阵清单",
+  "groups": {
+    "core": {
+      "count": 128,
+      "limit": 10000,
+      "rule": "笔配置全量组合（bi_algo 固定 normal） × left_seg_method 全量"
+    },
+    "zs": {
+      "count": 30,
+      "limit": 12000,
+      "rule": "2 个代表性核心组合 × 中枢组合矩阵",
+      "representative_cores": [
+        "core_default_peak",
+        "core_contrast_all"
+      ]
+    },
+    "bsp": {
+      "count": 7,
+      "limit": 12000,
+      "rule": "1 个完整三层代表组合 × 买卖点覆盖场景",
+      "reference_combo": "core_default_peak__zs_over_seg"
+    }
+  },
+  "counts": {
+    "total": 165
+  }
+}

@@ -1,0 +1,3 @@
+[submodule "pychan"]
+	path = pychan
+	url = https://github.com/Vespa314/chan.py.git
