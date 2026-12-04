@@ -1,4 +1,6 @@
 import { filterUsRthBars, NY_TZ, RTH_SESSION, type OhlcvBar } from "./market-session";
+import { isCryptoSymbol, parseTimeToUnixMs } from "./offline-utils";
+import { fetchChanAnalyze, isChanSupportedResolution } from "./chan-api";
 import { fetchTvHistory, subscribeTvBars, unsubscribeTvBars } from "./tv-ws-feed";
 
 // Approximate real-time intraday resolutions use the shared TV WebSocket feed.
@@ -31,6 +33,13 @@ export function isTvFeedResolution(
 }
 
 type TradingViewBar = OhlcvBar;
+
+type HistoricalBarsEntry = {
+  bars: TradingViewBar[];
+  promise?: Promise<TradingViewBar[]>;
+};
+
+const historicalBarsCache = new Map<string, HistoricalBarsEntry>();
 
 type DatafeedConfiguration = {
   supported_resolutions: readonly string[];
@@ -111,6 +120,76 @@ function normalizeSymbol(symbol: string): string {
   }
 
   return normalized;
+}
+
+function analyzeHistoryCacheKey(
+  ticker: string,
+  resolution: SupportedResolution,
+): string {
+  return `${ticker}:${resolution}`;
+}
+
+async function fetchAnalyzeHistory(
+  ticker: string,
+  resolution: SupportedResolution,
+): Promise<TradingViewBar[]> {
+  const key = analyzeHistoryCacheKey(ticker, resolution);
+  const cached = historicalBarsCache.get(key);
+  if (cached) {
+    if (cached.promise) return cached.promise;
+    if (cached.bars.length > 0) return cached.bars;
+  }
+
+  if (!isChanSupportedResolution(resolution)) {
+    throw new Error(`Historical Chan data is not available for resolution ${resolution}`);
+  }
+
+  const entry: HistoricalBarsEntry = { bars: [] };
+  const request = fetchChanAnalyze(ticker, resolution)
+    .then((data) => {
+      const isUtc = isCryptoSymbol(ticker);
+      const bars = data.raw_kline_list
+        .map((item) => ({
+          time: parseTimeToUnixMs(item.time, isUtc),
+          open: item.open,
+          high: item.high,
+          low: item.low,
+          close: item.close,
+          volume: item.volume ?? 0,
+        }))
+        .filter((bar) => Number.isFinite(bar.time))
+        .sort((left, right) => left.time - right.time);
+
+      entry.bars = bars;
+      entry.promise = undefined;
+      return bars;
+    })
+    .catch((error: unknown) => {
+      historicalBarsCache.delete(key);
+      throw error;
+    });
+
+  entry.promise = request;
+  historicalBarsCache.set(key, entry);
+  return request;
+}
+
+function selectHistoricalBars(
+  bars: TradingViewBar[],
+  period: PeriodParams,
+): TradingViewBar[] {
+  const fromMs = period.from * 1_000;
+  const toMs = period.to * 1_000;
+  const inRange = bars.filter((bar) => bar.time >= fromMs && bar.time < toMs);
+
+  if (inRange.length >= period.countBack || period.countBack <= 0) {
+    return inRange;
+  }
+
+  const firstRangeTime = inRange[0]?.time ?? toMs;
+  const earlier = bars.filter((bar) => bar.time < firstRangeTime);
+  const needed = period.countBack - inRange.length;
+  return [...earlier.slice(-needed), ...inRange];
 }
 
 function makeSymbolInfo(symbolName: string): SymbolInfo {
@@ -217,29 +296,29 @@ export function createTvDatafeed() {
 
         const symbol = normalizeSymbol(symbolInfo.ticker);
 
-        if (!periodParams.firstDataRequest) {
+        if (!isChanSupportedResolution(resolution) && !periodParams.firstDataRequest) {
           onHistoryCallback([], { noData: true });
           return;
         }
 
-        const tvBars = filterUsRthBars(
-          await fetchTvHistory(
-            symbol,
-            resolution,
-            periodParams.countBack,
-          ),
-        );
+        const tvBars = isChanSupportedResolution(resolution)
+          ? await fetchAnalyzeHistory(symbol, resolution)
+          : filterUsRthBars(
+              await fetchTvHistory(symbol, resolution, periodParams.countBack),
+            );
+        const barsForWindow = selectHistoricalBars(tvBars, periodParams);
 
-        console.info("[TV WS bars]", {
+        console.info(isChanSupportedResolution(resolution) ? "[Chan API history]" : "[TV WS bars]", {
           symbol,
           resolution,
           countBack: periodParams.countBack,
-          rthBarsReturned: tvBars.length,
+          rthBarsAvailable: tvBars.length,
+          barsReturned: barsForWindow.length,
           firstDataRequest: periodParams.firstDataRequest,
         });
 
-        onHistoryCallback(tvBars, {
-          noData: tvBars.length === 0,
+        onHistoryCallback(barsForWindow, {
+          noData: barsForWindow.length === 0,
         });
       } catch (error) {
         onErrorCallback(error instanceof Error ? error.message : String(error));
