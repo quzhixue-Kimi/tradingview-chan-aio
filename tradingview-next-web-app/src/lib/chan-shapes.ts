@@ -5,7 +5,7 @@
  * bsp_list, pivot zones) into TradingView chart shapes via the
  * createShape / createMultipointShape API.
  *
- * All logic is ported from tradingview-next-app-v31 / TradingViewChart.tsx.
+ * The drawing helpers translate analysis data to chart shapes.
  */
 
 import type { BiItem, BspItem, CvdPoint, PivotZone, ZsItem } from "./chan-api";
@@ -15,6 +15,8 @@ import type { BiItem, BspItem, CvdPoint, PivotZone, ZsItem } from "./chan-api";
 // ---------------------------------------------------------------------------
 
 export type TvPoint = { time: number; price: number };
+
+export type TimeRange = { from: number; to: number };
 
 export type ChartApi = {
   createShape(
@@ -248,10 +250,17 @@ export async function drawChanTheory(
   biList: BiItem[],
   zsList: ZsItem[],
   bspList: BspItem[],
+  visibleRange?: TimeRange | null,
 ): Promise<ShapeId[]> {
   const ids: ShapeId[] = [];
   const idxToTime = buildIdxToTimeMap(rawKlines);
   const hasMultiPoint = typeof chart.createMultipointShape === "function";
+  const rangeFrom = visibleRange?.from;
+  const rangeTo = visibleRange?.to;
+  const isInRange = (time: number) =>
+    rangeFrom == null || rangeTo == null || (time >= rangeFrom && time <= rangeTo);
+  const isSegmentVisible = (start: number, end: number) =>
+    rangeFrom == null || rangeTo == null || (end >= rangeFrom && start <= rangeTo);
 
   // --- 笔 (bi) ---
   for (const bi of biList) {
@@ -262,7 +271,8 @@ export async function drawChanTheory(
       beginTs == null ||
       endTs == null ||
       bi.begin_price == null ||
-      bi.end_price == null
+      bi.end_price == null ||
+      !isSegmentVisible(beginTs, endTs)
     ) {
       continue;
     }
@@ -301,7 +311,8 @@ export async function drawChanTheory(
       beginTs == null ||
       endTs == null ||
       zs.low == null ||
-      zs.high == null
+      zs.high == null ||
+      !isSegmentVisible(beginTs, endTs)
     ) {
       continue;
     }
@@ -338,7 +349,7 @@ export async function drawChanTheory(
   for (const bsp of bspList) {
     const ts = getTimeByKluIdx(idxToTime, bsp.klu_idx, bsp.time);
 
-    if (ts == null || bsp.price == null) continue;
+    if (ts == null || bsp.price == null || !isInRange(ts)) continue;
 
     const id = await resolveShapeId(
       chart.createShape(

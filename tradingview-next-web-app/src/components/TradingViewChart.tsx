@@ -49,6 +49,11 @@ declare global {
           onIntervalChanged: () => {
             subscribe: (obj: null, fn: () => void) => void;
           };
+          onVisibleRangeChanged: () => {
+            subscribe: (obj: null, fn: () => void) => void;
+            unsubscribe?: (obj: null, fn: () => void) => void;
+          };
+          getVisibleRange?: () => { from: number; to: number };
           createStudy: (
             name: string,
             forceOverlay?: boolean,
@@ -118,6 +123,7 @@ export default function TradingViewChart({
   useEffect(() => {
     let disposed = false;
     let pollTimer: number | null = null;
+    let visibleRangeRefreshTimer: number | null = null;
 
     // Per-overlay state: shape IDs and whether the study is currently active.
     const chanShapeIds: ShapeId[] = [];
@@ -244,7 +250,14 @@ export default function TradingViewChart({
         // ----------------------------------------------------------------
         // Chan Theory overlay
         // ----------------------------------------------------------------
+        let chanRefreshInProgress = false;
+        let chanRefreshQueued = false;
+
         async function refreshChanOverlay(forceRedraw = false): Promise<void> {
+          if (chanRefreshInProgress) {
+            chanRefreshQueued = true;
+            return;
+          }
           const enabled = hasStudy(CHAN_THEORY_STUDY_NAME);
 
           if (!enabled) {
@@ -270,6 +283,7 @@ export default function TradingViewChart({
             }
 
             try {
+              chanRefreshInProgress = true;
               const data = await fetchChanAnalyze(currentTicker(), res);
               if (disposed) return;
 
@@ -279,6 +293,7 @@ export default function TradingViewChart({
                 data.bi_list,
                 data.zs_list,
                 data.bsp_list,
+                chart.getVisibleRange?.() ?? null,
               );
 
               chanShapeIds.push(...newIds);
@@ -291,6 +306,12 @@ export default function TradingViewChart({
               });
             } catch (err) {
               console.error("[Chan Theory] fetch/draw failed", err);
+            } finally {
+              chanRefreshInProgress = false;
+              if (chanRefreshQueued && !disposed) {
+                chanRefreshQueued = false;
+                void refreshChanOverlay(true);
+              }
             }
           }
         }
@@ -350,6 +371,10 @@ export default function TradingViewChart({
         // state so the next poll re-evaluates from scratch.
         // ----------------------------------------------------------------
         function onChartContextChanged(): void {
+          if (visibleRangeRefreshTimer !== null) {
+            window.clearTimeout(visibleRangeRefreshTimer);
+            visibleRangeRefreshTimer = null;
+          }
           clearShapes(chart, chanShapeIds);
           chanEnabled = false;
 
@@ -359,6 +384,17 @@ export default function TradingViewChart({
 
         chart.onSymbolChanged().subscribe(null, onChartContextChanged);
         chart.onIntervalChanged().subscribe(null, onChartContextChanged);
+
+        const onVisibleRangeChanged = () => {
+          if (visibleRangeRefreshTimer !== null) {
+            window.clearTimeout(visibleRangeRefreshTimer);
+          }
+          visibleRangeRefreshTimer = window.setTimeout(() => {
+            visibleRangeRefreshTimer = null;
+            void refreshChanOverlay(true);
+          }, 150);
+        };
+        chart.onVisibleRangeChanged().subscribe(null, onVisibleRangeChanged);
 
         // ----------------------------------------------------------------
         // Polling loop: detect study add/remove every STUDY_POLL_MS ms.
@@ -387,6 +423,9 @@ export default function TradingViewChart({
 
       if (pollTimer !== null) {
         window.clearInterval(pollTimer);
+      }
+      if (visibleRangeRefreshTimer !== null) {
+        window.clearTimeout(visibleRangeRefreshTimer);
       }
 
       widgetRef.current?.remove();
