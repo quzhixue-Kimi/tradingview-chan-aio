@@ -87,7 +87,7 @@ export type PivotSrResult = {
 /**
  * Resolutions supported by the offline chan backend.
  */
-export const CHAN_SUPPORTED_RESOLUTIONS = ["15", "30", "60"] as const;
+export const CHAN_SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60"] as const;
 
 export type ChanSupportedResolution =
   (typeof CHAN_SUPPORTED_RESOLUTIONS)[number];
@@ -101,6 +101,7 @@ export function isChanSupportedResolution(
 }
 
 const RESOLUTION_TO_LEVEL: Record<ChanSupportedResolution, string> = {
+  "3": "3M",
   "15": "15M",
   "30": "30M",
   "60": "1H",

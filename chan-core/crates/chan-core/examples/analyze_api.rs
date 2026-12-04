@@ -182,6 +182,7 @@ fn normalize_code(code: &str) -> String {
 fn parse_level(level: &str) -> Result<(CFreq, &'static str, &'static str)> {
     let normalized = level.trim().to_ascii_lowercase();
     let (db_level, resp_level) = match normalized.as_str() {
+        "3m" => ("3m", "3M"),
         "15m" => ("15m", "15M"),
         "30m" => ("30m", "30M"),
         "1h" => ("1h", "1H"),
@@ -265,6 +266,7 @@ fn yahoo_interval_period(level: &str) -> Result<(&'static str, &'static str, i64
         "1h" => ("60m", "730d", 5),
         "30m" => ("30m", "60d", 3),
         "15m" => ("15m", "60d", 3),
+        "3m" => anyhow::bail!("3m is provided by offline resampling, not Yahoo"),
         _ => anyhow::bail!("{level} is a derived interval, not a Yahoo source interval"),
     })
 }
@@ -859,12 +861,22 @@ async fn analyze(state: &AppState, req: AnalyzeRequest) -> Result<Value> {
     // 清理该股票早于今天的旧缓存
     delete_old_cache_for_code(&client, &symbol, today).await;
 
-    // ---- 2. 未命中缓存：增量刷新 Yahoo 源周期，并从 1h 重算 2h/4h ----
+    // ---- 2. 未命中缓存：刷新在线 Yahoo 周期；3m 由离线 1m resampling 写入 ----
     let http = HttpClient::builder()
         .timeout(std::time::Duration::from_secs(45))
         .build()
         .context("failed to initialize Yahoo Finance HTTP client")?;
-    refresh_all_levels(&http, &client, &symbol).await?;
+    if db_level == "3m" {
+        let row = client
+            .query_opt(
+                "SELECT 1 FROM kline WHERE code = $1 AND level = $2 LIMIT 1",
+                &[&symbol, &db_level],
+            )
+            .await?;
+        anyhow::ensure!(row.is_some(), "no offline 3m kline data found for {symbol}");
+    } else {
+        refresh_all_levels(&http, &client, &symbol).await?;
+    }
 
     // ---- 3. 从已更新的 kline 表读取请求周期并运行 chan-core 计算 ----
     let rows = query_kline_rows(&client, &symbol, db_level).await?;
