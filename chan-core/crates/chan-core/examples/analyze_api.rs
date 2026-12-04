@@ -6,14 +6,59 @@ use chan_core::{
     config::{BSPointTypeSet, ZSAlgo},
     domain::{CBi, CZS, Element},
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{fs, path::Path, sync::Arc};
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const PORT: u16 = 8002;
+const CACHE_ENDPOINT: &str = "analyze";
 const DEFAULT_ENV_FILE: &str = "/etc/default/chan-api.env";
+const REAGG_WINDOW_DAYS: i64 = 5;
+
+#[derive(Deserialize)]
+struct YahooChartResponse {
+    chart: YahooChartResult,
+}
+
+#[derive(Deserialize)]
+struct YahooChartResult {
+    result: Option<Vec<YahooChartData>>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct YahooChartData {
+    timestamp: Option<Vec<i64>>,
+    indicators: YahooIndicators,
+}
+
+#[derive(Deserialize)]
+struct YahooIndicators {
+    quote: Vec<YahooQuote>,
+}
+
+#[derive(Deserialize)]
+struct YahooQuote {
+    open: Vec<Option<f64>>,
+    high: Vec<Option<f64>>,
+    low: Vec<Option<f64>>,
+    close: Vec<Option<f64>>,
+    volume: Vec<Option<i64>>,
+}
+
+#[derive(Clone)]
+struct KlineUpsert {
+    time: NaiveDateTime,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: i64,
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -214,8 +259,383 @@ fn build_rustls_connector() -> MakeRustlsConnect {
     MakeRustlsConnect::new(config)
 }
 
+fn yahoo_interval_period(level: &str) -> Result<(&'static str, &'static str, i64)> {
+    Ok(match level {
+        "1d" => ("1d", "20y", 5),
+        "1h" => ("60m", "730d", 5),
+        "30m" => ("30m", "60d", 3),
+        "15m" => ("15m", "60d", 3),
+        _ => anyhow::bail!("{level} is a derived interval, not a Yahoo source interval"),
+    })
+}
+
+fn market_naive_datetime(timestamp: i64) -> Result<NaiveDateTime> {
+    // kline_store stores US exchange wall time without a timezone. Yahoo timestamps are UTC;
+    // convert to New York time first, preserving DST, before dropping the timezone.
+    let utc = DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .context("invalid Yahoo Finance timestamp")?;
+    Ok(utc.with_timezone(&chrono_tz::America::New_York).naive_local())
+}
+
+async fn fetch_yahoo_klines(
+    http: &HttpClient,
+    code: &str,
+    level: &str,
+    start: Option<NaiveDateTime>,
+) -> Result<Vec<KlineUpsert>> {
+    let (interval, period, _) = yahoo_interval_period(level)?;
+    let period1 = match start {
+        Some(dt) => {
+            let local = chrono_tz::America::New_York
+                .from_local_datetime(&dt)
+                .earliest()
+                .context("cannot convert database timestamp to New York time")?;
+            local.with_timezone(&Utc).timestamp()
+        }
+        None => 0,
+    };
+    let period2 = Utc::now().timestamp();
+    let url = if start.is_some() {
+        format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{code}?period1={period1}&period2={period2}&interval={interval}&events=history"
+        )
+    } else {
+        format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{code}?range={period}&interval={interval}&events=history"
+        )
+    };
+    let response = http
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 chan-core analyze-api")
+        .send()
+        .await
+        .with_context(|| format!("Yahoo Finance request failed: {code} {level}"))?
+        ;
+    let status = response.status();
+    let response_text = response
+        .text()
+        .await
+        .with_context(|| format!("failed reading Yahoo Finance response: {code} {level}"))?;
+    anyhow::ensure!(
+        status.is_success(),
+        "Yahoo Finance returned HTTP {status} for {code} {level}: {response_text}"
+    );
+    let response: YahooChartResponse = serde_json::from_str(&response_text)
+        .with_context(|| format!("invalid Yahoo Finance response: {code} {level}"))?;
+
+    if let Some(error) = response.chart.error {
+        anyhow::bail!("Yahoo Finance API error for {code} {level}: {error}");
+    }
+    let chart = response
+        .chart
+        .result
+        .and_then(|mut entries| (!entries.is_empty()).then(|| entries.remove(0)))
+        .with_context(|| format!("Yahoo Finance returned no data for {code} {level}"))?;
+    let timestamps = chart
+        .timestamp
+        .context("Yahoo Finance response is missing timestamps")?;
+    let quote = chart
+        .indicators
+        .quote
+        .into_iter()
+        .next()
+        .context("Yahoo Finance response is missing quote data")?;
+
+    let mut rows = Vec::with_capacity(timestamps.len());
+    for idx in 0..timestamps.len() {
+        let (Some(open), Some(high), Some(low), Some(close)) = (
+            quote.open.get(idx).copied().flatten(),
+            quote.high.get(idx).copied().flatten(),
+            quote.low.get(idx).copied().flatten(),
+            quote.close.get(idx).copied().flatten(),
+        ) else {
+            continue;
+        };
+        let mut time = market_naive_datetime(timestamps[idx])?;
+
+        // Yahoo intraday timestamps are bar starts, while kline stores bar ends.
+        if matches!(level, "15m" | "30m" | "1h") {
+            let (hour, minute) = (time.hour(), time.minute());
+            let aligned = (level == "1h" && matches!(minute, 30))
+                || (level == "30m" && matches!(minute, 0 | 30))
+                || (level == "15m" && minute % 15 == 0);
+            let after_session = hour > 15
+                || (hour == 15
+                    && minute
+                        > if level == "15m" { 45 } else { 30 });
+            if !aligned || hour < 9 || (hour == 9 && minute < 30) || after_session {
+                continue;
+            }
+            // Python's _apply_intraday_bar_end_time maps each accepted Yahoo timestamp
+            // to the identical HH:MM bar-end value; it does not add the interval.
+        }
+
+        rows.push(KlineUpsert {
+            time,
+            open,
+            high,
+            low,
+            close,
+            volume: quote.volume.get(idx).copied().flatten().unwrap_or(0),
+        });
+    }
+    rows.sort_by_key(|row| row.time);
+    anyhow::ensure!(!rows.is_empty(), "Yahoo Finance returned no usable bars for {code} {level}");
+    Ok(rows)
+}
+
+async fn latest_kline_time(client: &Client, code: &str, level: &str) -> Result<Option<NaiveDateTime>> {
+    let row = client
+        .query_opt(
+            "SELECT MAX(\"time\") FROM kline WHERE code = $1 AND level = $2",
+            &[&code, &level],
+        )
+        .await?;
+    Ok(row.and_then(|r| r.get::<_, Option<NaiveDateTime>>(0)))
+}
+
+async fn upsert_klines(client: &Client, code: &str, level: &str, rows: &[KlineUpsert]) -> Result<u64> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    const SQL: &str = r#"
+        INSERT INTO kline (code, level, "time", open, high, low, close, volume)
+        VALUES (
+            $1, $2, $3,
+            ($4::double precision)::numeric,
+            ($5::double precision)::numeric,
+            ($6::double precision)::numeric,
+            ($7::double precision)::numeric,
+            $8
+        )
+        ON CONFLICT (code, level, "time") DO UPDATE SET
+            open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+            close = EXCLUDED.close, volume = EXCLUDED.volume, updated_at = now()
+        "#;
+    for row in rows {
+        client.execute(
+            SQL,
+            &[&code, &level, &row.time, &row.open, &row.high, &row.low, &row.close, &row.volume],
+        ).await?;
+    }
+    Ok(rows.len() as u64)
+}
+
+async fn update_yahoo_level(
+    http: &HttpClient,
+    client: &Client,
+    code: &str,
+    level: &str,
+) -> Result<()> {
+    let (_, _, backfill_days) = yahoo_interval_period(level)?;
+    let latest = latest_kline_time(client, code, level).await?;
+    let start = latest.map(|latest| {
+        let backfill_date = latest.date() - chrono::Duration::days(backfill_days);
+        backfill_date.and_hms_opt(0, 0, 0).expect("midnight is valid")
+    });
+    let rows = fetch_yahoo_klines(http, code, level, start).await?;
+    let upserted = upsert_klines(client, code, level, &rows).await?;
+    println!("[UPDATE] code={code} level={level} fetched={} upserted={upserted}", rows.len());
+    Ok(())
+}
+
+async fn read_1h_rows(client: &Client, code: &str) -> Result<Vec<KlineUpsert>> {
+    let rows = client.query(
+        r#"SELECT "time", open::double precision, high::double precision,
+                  low::double precision, close::double precision, volume
+           FROM kline WHERE code = $1 AND level = '1h' ORDER BY "time" ASC"#,
+        &[&code],
+    ).await?;
+    rows.into_iter().map(|row| Ok(KlineUpsert {
+        time: row.get(0),
+        open: row.get(1),
+        high: row.get(2),
+        low: row.get(3),
+        close: row.get(4),
+        volume: row.get(5),
+    })).collect()
+}
+
+fn aggregate_us_bars(hourly: &[KlineUpsert], target: &str) -> Result<Vec<KlineUpsert>> {
+    let bucket_map: &[(&str, usize)] = match target {
+        "2h" => &[("09:30", 0), ("10:30", 0), ("11:30", 1), ("12:30", 1), ("13:30", 2), ("14:30", 2), ("15:30", 3)],
+        "4h" => &[("09:30", 0), ("10:30", 0), ("11:30", 0), ("12:30", 0), ("13:30", 1), ("14:30", 1), ("15:30", 1)],
+        _ => anyhow::bail!("unsupported derived level {target}"),
+    };
+    let mut grouped: std::collections::BTreeMap<(NaiveDate, usize), Vec<&KlineUpsert>> = std::collections::BTreeMap::new();
+    for row in hourly {
+        let time_key = row.time.format("%H:%M").to_string();
+        if let Some((_, bucket)) = bucket_map.iter().find(|(time, _)| *time == time_key) {
+            grouped.entry((row.time.date(), *bucket)).or_default().push(row);
+        }
+    }
+    let mut result = Vec::with_capacity(grouped.len());
+    for ((date, bucket), bars) in grouped {
+        if bars.is_empty() { continue; }
+        let _start = bars[0].time;
+        let end_minutes = match target {
+            "2h" => match bucket { 0 => 9 * 60 + 30, 1 => 11 * 60 + 30, 2 => 13 * 60 + 30, _ => 15 * 60 + 30 },
+            _ => if bucket == 0 { 9 * 60 + 30 } else { 13 * 60 + 30 },
+        };
+        let time = date.and_hms_opt(end_minutes / 60, end_minutes % 60, 0).context("invalid aggregate timestamp")?;
+        result.push(KlineUpsert {
+            time,
+            open: bars[0].open,
+            high: bars.iter().map(|bar| bar.high).fold(f64::NEG_INFINITY, f64::max),
+            low: bars.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min),
+            close: bars[bars.len() - 1].close,
+            volume: bars.iter().map(|bar| bar.volume).sum(),
+        });
+    }
+    Ok(result)
+}
+
+async fn reaggregate_2h_4h(client: &Client, code: &str) -> Result<()> {
+    let hourly = read_1h_rows(client, code).await?;
+    anyhow::ensure!(!hourly.is_empty(), "no 1h data available to aggregate {code} 2h/4h");
+    let cutoff = Local::now().naive_local() - chrono::Duration::days(REAGG_WINDOW_DAYS);
+    for level in ["2h", "4h"] {
+        let latest = latest_kline_time(client, code, level).await?;
+        let recompute_from = if latest.is_some() {
+            let cutoff_date = cutoff.date();
+            Some(cutoff_date.and_hms_opt(0, 0, 0).context("invalid reaggregation cutoff")?)
+        } else {
+            None
+        };
+        if let Some(from) = recompute_from {
+            client.execute(
+                "DELETE FROM kline WHERE code = $1 AND level = $2 AND \"time\" >= $3",
+                &[&code, &level, &from],
+            ).await?;
+        }
+        let mut aggregates = aggregate_us_bars(&hourly, level)?;
+        if let Some(from) = recompute_from {
+            aggregates.retain(|bar| bar.time >= from);
+        }
+        let count = upsert_klines(client, code, level, &aggregates).await?;
+        println!("[REAGG] code={code} level={level} upserted={count}");
+    }
+    Ok(())
+}
+
+async fn refresh_all_levels(http: &HttpClient, client: &Client, code: &str) -> Result<()> {
+    // 1h 必须先更新，因为 2h/4h 均由 1h 聚合得出。
+    for level in ["1h", "1d", "30m", "15m"] {
+        update_yahoo_level(http, client, code, level)
+            .await
+            .with_context(|| format!("failed refreshing source kline {code} {level}"))?;
+    }
+    reaggregate_2h_4h(client, code)
+        .await
+        .with_context(|| format!("failed reaggregating {code} 2h/4h"))
+}
+
+async fn connect_db(database_url: &str) -> Result<Client> {
+    if should_use_tls(database_url) {
+        let tls = build_rustls_connector();
+        let (client, connection) = tokio_postgres::connect(database_url, tls)
+            .await
+            .context("failed to connect to PostgreSQL with TLS")?;
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                eprintln!("postgres TLS connection error: {err}");
+            }
+        });
+        Ok(client)
+    } else {
+        let (client, connection) = tokio_postgres::connect(database_url, NoTls)
+            .await
+            .context("failed to connect to PostgreSQL without TLS")?;
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                eprintln!("postgres connection error: {err}");
+            }
+        });
+        Ok(client)
+    }
+}
+
+async fn get_cached(
+    client: &Client,
+    code: &str,
+    level: &str,
+    endpoint: &str,
+    today: NaiveDate,
+) -> Option<Value> {
+    const SQL: &str = r#"
+        SELECT content::text
+        FROM api_response_cache
+        WHERE code = $1 AND level = $2 AND endpoint = $3 AND today = $4
+        LIMIT 1
+    "#;
+
+    match client
+        .query_opt(SQL, &[&code, &level, &endpoint, &today])
+        .await
+    {
+        Ok(Some(row)) => {
+            let raw_json: String = row.get(0);
+            match serde_json::from_str::<Value>(&raw_json) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    eprintln!("Cache JSON parse error: {err}");
+                    None
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("Cache read error: {err}");
+            None
+        }
+    }
+}
+
+async fn delete_old_cache_for_code(client: &Client, code: &str, today: NaiveDate) {
+    const SQL: &str = r#"
+        DELETE FROM api_response_cache
+        WHERE code = $1 AND today < $2
+    "#;
+
+    if let Err(err) = client.execute(SQL, &[&code, &today]).await {
+        eprintln!("Cache cleanup error (code={code}, today={today}): {err}");
+    }
+}
+
+async fn set_cached(
+    client: &Client,
+    code: &str,
+    level: &str,
+    endpoint: &str,
+    today: NaiveDate,
+    content: &Value,
+) {
+    const SQL: &str = r#"
+        INSERT INTO api_response_cache (code, level, endpoint, today, content)
+        VALUES ($1, $2, $3, $4, $5::text::jsonb)
+        ON CONFLICT (code, level, endpoint, today)
+        DO UPDATE SET content = EXCLUDED.content, created_at = now()
+    "#;
+
+    let content_str = match serde_json::to_string(content) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Cache serialize error: {err}");
+            return;
+        }
+    };
+
+    println!("INSERT cache: code={code} level={level} endpoint={endpoint} today={today}");
+    if let Err(err) = client
+        .execute(SQL, &[&code, &level, &endpoint, &today, &content_str])
+        .await
+    {
+        eprintln!("Cache write error: {err}");
+    }
+}
+
 async fn query_kline_rows(
-    client: &tokio_postgres::Client,
+    client: &Client,
     symbol: &str,
     db_level: &str,
 ) -> Result<Vec<DbKlineRow>> {
@@ -255,35 +675,6 @@ async fn query_kline_rows(
         });
     }
     Ok(result)
-}
-
-async fn fetch_klines_from_db(
-    database_url: &str,
-    symbol: &str,
-    db_level: &str,
-) -> Result<Vec<DbKlineRow>> {
-    if should_use_tls(database_url) {
-        let tls = build_rustls_connector();
-        let (client, connection) = tokio_postgres::connect(database_url, tls)
-            .await
-            .context("failed to connect to PostgreSQL with TLS")?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                eprintln!("postgres TLS connection error: {err}");
-            }
-        });
-        query_kline_rows(&client, symbol, db_level).await
-    } else {
-        let (client, connection) = tokio_postgres::connect(database_url, NoTls)
-            .await
-            .context("failed to connect to PostgreSQL without TLS")?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                eprintln!("postgres connection error: {err}");
-            }
-        });
-        query_kline_rows(&client, symbol, db_level).await
-    }
 }
 
 fn build_chan_config() -> ChanConfig {
@@ -452,23 +843,59 @@ fn run_chan_analyze(
     })
 }
 
-async fn analyze(state: &AppState, req: AnalyzeRequest) -> Result<ApiResponse> {
+async fn analyze(state: &AppState, req: AnalyzeRequest) -> Result<Value> {
     let symbol = normalize_code(&req.code);
     anyhow::ensure!(!symbol.is_empty(), "code must not be empty");
     let (freq, db_level, resp_level) = parse_level(&req.level)?;
+    let today = Local::now().date_naive();
 
-    let rows = fetch_klines_from_db(&state.database_url, &symbol, db_level).await?;
-    tokio::task::spawn_blocking(move || {
-        run_chan_analyze(symbol, freq, db_level, resp_level, rows)
+    let client = connect_db(&state.database_url).await?;
+
+    // ---- 1. 查询当天 api_response_cache ----
+    if let Some(cached) = get_cached(&client, &symbol, resp_level, CACHE_ENDPOINT, today).await {
+        return Ok(cached);
+    }
+
+    // 清理该股票早于今天的旧缓存
+    delete_old_cache_for_code(&client, &symbol, today).await;
+
+    // ---- 2. 未命中缓存：增量刷新 Yahoo 源周期，并从 1h 重算 2h/4h ----
+    let http = HttpClient::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .context("failed to initialize Yahoo Finance HTTP client")?;
+    refresh_all_levels(&http, &client, &symbol).await?;
+
+    // ---- 3. 从已更新的 kline 表读取请求周期并运行 chan-core 计算 ----
+    let rows = query_kline_rows(&client, &symbol, db_level).await?;
+    let symbol_for_calc = symbol.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        run_chan_analyze(symbol_for_calc, freq, db_level, resp_level, rows)
     })
     .await
-    .context("chan analyze task panicked")?
+    .context("chan analyze task panicked")??;
+
+    let response_json =
+        serde_json::to_value(&response).context("failed to serialize analyze response")?;
+
+    // ---- 4. 写入当天 api_response_cache ----
+    set_cached(
+        &client,
+        &symbol,
+        resp_level,
+        CACHE_ENDPOINT,
+        today,
+        &response_json,
+    )
+    .await;
+
+    Ok(response_json)
 }
 
 async fn analyze_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AnalyzeRequest>,
-) -> Result<Json<ApiResponse>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     analyze(&state, payload)
         .await
         .map(Json)
