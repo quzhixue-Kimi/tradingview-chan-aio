@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 
 import {
-  createTwelveDatafeed,
+  createTvDatafeed,
   isSupportedResolution,
   type SupportedResolution,
 } from "@/lib/datafeed";
@@ -142,7 +142,7 @@ export default function TradingViewChart({
         container: CHART_CONTAINER_ID,
         library_path: "/charting_library/",
 
-        datafeed: createTwelveDatafeed(),
+        datafeed: createTvDatafeed(),
 
         symbol: symbol.trim().toUpperCase() || "QQQ",
         interval,

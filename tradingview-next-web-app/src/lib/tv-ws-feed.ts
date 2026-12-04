@@ -3,7 +3,7 @@ import type { OhlcvBar } from "./market-session";
 /**
  * 近似实时 K 线数据源：连接自建的 tv-ws-server（TradingView-API 的 WebSocket 桥）。
  *
- * 目前只用于 3 分钟周期；datafeed.ts 在 resolution === "3" 时调用本文件。
+ * Used by the approximate real-time datafeed for supported intraday resolutions.
  *
  * 协议（服务端 tv-ws-server）：
  *   -> {"action":"subscribe","symbol":"SPY","resolution":"3","count":500}
@@ -24,7 +24,7 @@ import type { OhlcvBar } from "./market-session";
 const TV_WS_URL = process.env.NEXT_PUBLIC_TV_WS_URL ?? "";
 const TV_WS_TOKEN = process.env.NEXT_PUBLIC_TV_WS_TOKEN ?? "";
 
-const MAX_HISTORY_COUNT = 1000;
+const MAX_HISTORY_COUNT = 5000;
 const DEFAULT_HISTORY_COUNT = 500;
 
 const HISTORY_TIMEOUT_MS = 30_000;
