@@ -492,44 +492,66 @@ fn aggregate_us_bars(hourly: &[KlineUpsert], target: &str) -> Result<Vec<KlineUp
     Ok(result)
 }
 
-async fn reaggregate_2h_4h(client: &Client, code: &str) -> Result<()> {
+async fn reaggregate_level(client: &Client, code: &str, level: &str) -> Result<()> {
+    anyhow::ensure!(level == "2h" || level == "4h", "unsupported derived level {level}");
     let hourly = read_1h_rows(client, code).await?;
     anyhow::ensure!(!hourly.is_empty(), "no 1h data available to aggregate {code} 2h/4h");
     let cutoff = Local::now().naive_local() - chrono::Duration::days(REAGG_WINDOW_DAYS);
-    for level in ["2h", "4h"] {
-        let latest = latest_kline_time(client, code, level).await?;
-        let recompute_from = if latest.is_some() {
-            let cutoff_date = cutoff.date();
-            Some(cutoff_date.and_hms_opt(0, 0, 0).context("invalid reaggregation cutoff")?)
-        } else {
-            None
-        };
-        if let Some(from) = recompute_from {
-            client.execute(
-                "DELETE FROM kline WHERE code = $1 AND level = $2 AND \"time\" >= $3",
-                &[&code, &level, &from],
-            ).await?;
-        }
-        let mut aggregates = aggregate_us_bars(&hourly, level)?;
-        if let Some(from) = recompute_from {
-            aggregates.retain(|bar| bar.time >= from);
-        }
-        let count = upsert_klines(client, code, level, &aggregates).await?;
-        println!("[REAGG] code={code} level={level} upserted={count}");
+    let latest = latest_kline_time(client, code, level).await?;
+    let recompute_from = if latest.is_some() {
+        Some(cutoff.date().and_hms_opt(0, 0, 0).context("invalid reaggregation cutoff")?)
+    } else {
+        None
+    };
+    if let Some(from) = recompute_from {
+        client.execute(
+            "DELETE FROM kline WHERE code = $1 AND level = $2 AND \"time\" >= $3",
+            &[&code, &level, &from],
+        ).await?;
     }
+    let mut aggregates = aggregate_us_bars(&hourly, level)?;
+    if let Some(from) = recompute_from {
+        aggregates.retain(|bar| bar.time >= from);
+    }
+    let count = upsert_klines(client, code, level, &aggregates).await?;
+    println!("[REAGG] code={code} level={level} upserted={count}");
     Ok(())
 }
 
-async fn refresh_all_levels(http: &HttpClient, client: &Client, code: &str) -> Result<()> {
-    // 1h 必须先更新，因为 2h/4h 均由 1h 聚合得出。
-    for level in ["1h", "1d", "30m", "15m"] {
-        update_yahoo_level(http, client, code, level)
-            .await
-            .with_context(|| format!("failed refreshing source kline {code} {level}"))?;
+async fn refresh_requested_level(
+    http: &HttpClient,
+    client: &Client,
+    code: &str,
+    level: &str,
+) -> Result<()> {
+    match level {
+        "3m" => {
+            let exists = client
+                .query_opt(
+                    "SELECT 1 FROM kline WHERE code = $1 AND level = $2 LIMIT 1",
+                    &[&code, &level],
+                )
+                .await?;
+            anyhow::ensure!(exists.is_some(), "no offline 3m kline data found for {code}");
+        }
+        "15m" | "30m" | "1h" | "1d" => {
+            update_yahoo_level(http, client, code, level)
+                .await
+                .with_context(|| format!("failed refreshing requested kline {code} {level}"))?;
+        }
+        "2h" | "4h" => {
+            // Derived levels depend only on 1h bars. Refresh them if present;
+            // if the table has no 1h data yet, download the available Yahoo history first.
+            if latest_kline_time(client, code, "1h").await?.is_none() {
+                update_yahoo_level(http, client, code, "1h")
+                    .await
+                    .with_context(|| format!("failed bootstrapping 1h source data for {code}"))?;
+            }
+            reaggregate_level(client, code, level).await?;
+        }
+        _ => anyhow::bail!("unsupported refresh level: {level}"),
     }
-    reaggregate_2h_4h(client, code)
-        .await
-        .with_context(|| format!("failed reaggregating {code} 2h/4h"))
+    Ok(())
 }
 
 async fn connect_db(database_url: &str) -> Result<Client> {
@@ -861,22 +883,12 @@ async fn analyze(state: &AppState, req: AnalyzeRequest) -> Result<Value> {
     // 清理该股票早于今天的旧缓存
     delete_old_cache_for_code(&client, &symbol, today).await;
 
-    // ---- 2. 未命中缓存：刷新在线 Yahoo 周期；3m 由离线 1m resampling 写入 ----
+    // ---- 2. 缓存未命中时，只刷新本次请求所需的周期数据 ----
     let http = HttpClient::builder()
         .timeout(std::time::Duration::from_secs(45))
         .build()
         .context("failed to initialize Yahoo Finance HTTP client")?;
-    if db_level == "3m" {
-        let row = client
-            .query_opt(
-                "SELECT 1 FROM kline WHERE code = $1 AND level = $2 LIMIT 1",
-                &[&symbol, &db_level],
-            )
-            .await?;
-        anyhow::ensure!(row.is_some(), "no offline 3m kline data found for {symbol}");
-    } else {
-        refresh_all_levels(&http, &client, &symbol).await?;
-    }
+    refresh_requested_level(&http, &client, &symbol, db_level).await?;
 
     // ---- 3. 从已更新的 kline 表读取请求周期并运行 chan-core 计算 ----
     let rows = query_kline_rows(&client, &symbol, db_level).await?;
