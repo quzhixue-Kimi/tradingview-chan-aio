@@ -1,0 +1,24 @@
+[Unit]
+Description=Approximate real-time Chan Core WebSocket API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=chan
+Group=chan
+WorkingDirectory=/opt/chan-core
+EnvironmentFile=/etc/default/chan-realtime.env
+ExecStart=/opt/chan-core/target/release/examples/realtime_api
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=20
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

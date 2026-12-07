@@ -25,6 +25,7 @@ import {
   clearShapes,
   drawChanTheory,
   drawPivotSrZones,
+  parseTimeToUnixSec,
   type ChartApi,
   type ShapeId,
 } from "@/lib/chan-shapes";
@@ -77,6 +78,16 @@ const CHART_CONTAINER_ID = "tv_chart_container";
 
 /** How often (ms) to poll getAllStudies() to detect indicator add/remove. */
 const STUDY_POLL_MS = 800;
+
+function formatUtcForChanShapes(timestampMs: number): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(timestampMs));
+  const value = (type: string) => parts.find((part) => part.type === type)?.value ?? "00";
+  return `${value("year")}-${value("month")}-${value("day")} ${value("hour")}:${value("minute")}:${value("second")}`;
+}
 
 function loadChartingLibrary(): Promise<void> {
   if (window.TradingView) {
@@ -240,7 +251,9 @@ export default function TradingViewChart({
         // Helper: get current ticker and resolution from the chart.
         // ----------------------------------------------------------------
         function currentTicker(): string {
-          return chart.symbol().toUpperCase().split(":")[0].split(".")[0];
+          const symbol = chart.symbol().trim().toUpperCase();
+          const ticker = symbol.includes(":") ? symbol.split(":").at(-1) ?? symbol : symbol;
+          return ticker.split(".")[0];
         }
 
         function currentResolution(): string {
@@ -256,6 +269,7 @@ export default function TradingViewChart({
           key: string;
           data: Awaited<ReturnType<typeof fetchChanAnalyze>>;
         } | null = null;
+        let chanOfflineShapeIds: ShapeId[] = [];
 
         async function refreshChanOverlay(): Promise<void> {
           if (chanRefreshInProgress) {
@@ -267,6 +281,7 @@ export default function TradingViewChart({
           if (!enabled) {
             if (chanEnabled) {
               clearShapes(chart, chanShapeIds);
+              chanOfflineShapeIds = [];
               chanEnabled = false;
             }
             return;
@@ -280,6 +295,7 @@ export default function TradingViewChart({
           const needsRedraw = !chanEnabled || cacheChanged;
           if (needsRedraw) {
             clearShapes(chart, chanShapeIds);
+            chanOfflineShapeIds = [];
             chanEnabled = true;
 
             if (!isChanSupportedResolution(res)) {
@@ -298,6 +314,20 @@ export default function TradingViewChart({
               }
               if (disposed) return;
 
+              // Always draw the complete offline analysis as the historical
+              // baseline. The realtime session only adds/replaces its tail.
+              const offlineIds = await drawChanTheory(
+                chart,
+                data.raw_kline_list,
+                data.bi_list,
+                data.zs_list,
+                data.bsp_list,
+                chart.getVisibleRange?.() ?? null,
+              );
+              if (disposed) return;
+              chanOfflineShapeIds = offlineIds;
+              chanShapeIds.push(...offlineIds);
+
             } catch (err) {
               console.error("[Chan Theory] fetch/draw failed", err);
             } finally {
@@ -311,7 +341,7 @@ export default function TradingViewChart({
 
           // Shapes are deliberately limited to the current viewport. Recreate
           // them from the full cached API result whenever the user pans/zooms.
-          if (!disposed && chanEnabled && chanAnalyzeCache?.key === key) {
+          if (!disposed && chanEnabled && chanAnalyzeCache?.key === key && chanOfflineShapeIds.length === 0) {
             clearShapes(chart, chanShapeIds);
             try {
               const data = chanAnalyzeCache.data;
@@ -397,6 +427,7 @@ export default function TradingViewChart({
             visibleRangeRefreshTimer = null;
           }
           clearShapes(chart, chanShapeIds);
+          chanOfflineShapeIds = [];
           chanEnabled = false;
           chanAnalyzeCache = null;
 
@@ -443,9 +474,9 @@ export default function TradingViewChart({
     return () => {
       disposed = true;
 
-      if (pollTimer !== null) {
+        if (pollTimer !== null) {
         window.clearInterval(pollTimer);
-      }
+        }
       if (visibleRangeRefreshTimer !== null) {
         window.clearTimeout(visibleRangeRefreshTimer);
       }

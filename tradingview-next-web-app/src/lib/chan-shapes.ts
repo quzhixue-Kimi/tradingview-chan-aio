@@ -53,7 +53,7 @@ export type ShapeId = string | number;
  *   YYYY-MM-DD HH:mm
  *   YYYY-MM-DD HHmm
  */
-function parseTimeToUnixSec(timeStr: string): number | null {
+export function parseTimeToUnixSec(timeStr: string): number | null {
   if (!timeStr) return null;
 
   try {
