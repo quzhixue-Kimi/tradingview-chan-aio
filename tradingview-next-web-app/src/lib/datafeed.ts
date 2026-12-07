@@ -1,10 +1,10 @@
 import { filterUsRthBars, NY_TZ, RTH_SESSION, type OhlcvBar } from "./market-session";
-import { isCryptoSymbol, parseTimeToUnixMs } from "./offline-utils";
-import { fetchChanAnalyze, isChanSupportedResolution } from "./chan-api";
+import { parseTimeToUnixMs } from "./offline-utils";
+import { fetchChanAnalyze } from "./chan-api";
 import { fetchTvHistory, subscribeTvBars, unsubscribeTvBars } from "./tv-ws-feed";
 
-// Approximate real-time intraday resolutions use the shared TV WebSocket feed.
-export const SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60"] as const;
+// Approximate real-time resolutions use the shared TV WebSocket feed.
+export const SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60", "120", "240", "1D"] as const;
 
 export type SupportedResolution = (typeof SUPPORTED_RESOLUTIONS)[number];
 
@@ -18,6 +18,9 @@ export const RESOLUTION_LABELS: Record<SupportedResolution, string> = {
   "15": "15m",
   "30": "30m",
   "60": "1H",
+  "120": "2H",
+  "240": "4H",
+  "1D": "1D",
 };
 
 export function isSupportedResolution(
@@ -32,14 +35,13 @@ export function isTvFeedResolution(
   return TV_FEED_RESOLUTIONS.includes(resolution as TvFeedResolution);
 }
 
+export function toTvFeedResolution(resolution: SupportedResolution): string {
+  return resolution === "1D" ? "D" : resolution;
+}
+
 type TradingViewBar = OhlcvBar;
 
-type HistoricalBarsEntry = {
-  bars: TradingViewBar[];
-  promise?: Promise<TradingViewBar[]>;
-};
-
-const historicalBarsCache = new Map<string, HistoricalBarsEntry>();
+const offlineBarsCache = new Map<string, Promise<TradingViewBar[]>>();
 
 type DatafeedConfiguration = {
   supported_resolutions: readonly string[];
@@ -122,56 +124,43 @@ function normalizeSymbol(symbol: string): string {
   return normalized;
 }
 
-function analyzeHistoryCacheKey(
-  ticker: string,
-  resolution: SupportedResolution,
-): string {
-  return `${ticker}:${resolution}`;
-}
-
-async function fetchAnalyzeHistory(
+function fetchOfflineBars(
   ticker: string,
   resolution: SupportedResolution,
 ): Promise<TradingViewBar[]> {
-  const key = analyzeHistoryCacheKey(ticker, resolution);
-  const cached = historicalBarsCache.get(key);
-  if (cached) {
-    if (cached.promise) return cached.promise;
-    if (cached.bars.length > 0) return cached.bars;
-  }
+  const key = `${ticker}:${resolution}`;
+  const cached = offlineBarsCache.get(key);
+  if (cached) return cached;
 
-  if (!isChanSupportedResolution(resolution)) {
-    throw new Error(`Historical Chan data is not available for resolution ${resolution}`);
-  }
-
-  const entry: HistoricalBarsEntry = { bars: [] };
   const request = fetchChanAnalyze(ticker, resolution)
-    .then((data) => {
-      const isUtc = isCryptoSymbol(ticker);
-      const bars = data.raw_kline_list
-        .map((item) => ({
-          time: parseTimeToUnixMs(item.time, isUtc),
-          open: item.open,
-          high: item.high,
-          low: item.low,
-          close: item.close,
-          volume: item.volume ?? 0,
-        }))
-        .filter((bar) => Number.isFinite(bar.time))
-        .sort((left, right) => left.time - right.time);
-
-      entry.bars = bars;
-      entry.promise = undefined;
-      return bars;
-    })
+    .then((data) => data.raw_kline_list
+      .map((item) => ({
+        // API K-line times are UTC; normalize to the NY-session timestamps
+        // used by this chart's RTH TradingView symbol configuration.
+        time: parseTimeToUnixMs(item.time, false),
+        open: item.open,
+        high: item.high,
+        low: item.low,
+        close: item.close,
+        volume: item.volume ?? 0,
+      }))
+      .filter((bar) => Number.isFinite(bar.time))
+      .sort((a, b) => a.time - b.time))
     .catch((error: unknown) => {
-      historicalBarsCache.delete(key);
+      offlineBarsCache.delete(key);
       throw error;
     });
 
-  entry.promise = request;
-  historicalBarsCache.set(key, entry);
+  offlineBarsCache.set(key, request);
   return request;
+}
+
+function mergeBarsByTime(...sources: TradingViewBar[][]): TradingViewBar[] {
+  const byTime = new Map<number, TradingViewBar>();
+  for (const bars of sources) {
+    for (const bar of bars) byTime.set(bar.time, bar);
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
 function selectHistoricalBars(
@@ -213,9 +202,9 @@ function makeSymbolInfo(symbolName: string): SymbolInfo {
     volume_precision: 0,
 
     has_intraday: true,
-    intraday_multipliers: SUPPORTED_RESOLUTIONS,
+    intraday_multipliers: ["3", "15", "30", "60", "120", "240"],
 
-    has_daily: false,
+  has_daily: true,
     supported_resolutions: SUPPORTED_RESOLUTIONS,
 
     data_status: "streaming",
@@ -296,23 +285,26 @@ export function createTvDatafeed() {
 
         const symbol = normalizeSymbol(symbolInfo.ticker);
 
-        if (!isChanSupportedResolution(resolution) && !periodParams.firstDataRequest) {
-          onHistoryCallback([], { noData: true });
-          return;
-        }
+        const [offlineBars, tvBars] = await Promise.all([
+          fetchOfflineBars(symbol, resolution),
+          fetchTvHistory(
+            symbol,
+            toTvFeedResolution(resolution),
+            Math.min(Math.max(periodParams.countBack, 500), 5000),
+          ).then(filterUsRthBars),
+        ]);
+        // Offline API only supports 3m/15m/30m/1h/2h/4h/1d in configured backend.
+        // Use all cached/offline history, letting TV WS replace overlapping recent bars.
+        const mergedBars = mergeBarsByTime(offlineBars, tvBars);
+        const barsForWindow = selectHistoricalBars(mergedBars, periodParams);
 
-        const tvBars = isChanSupportedResolution(resolution)
-          ? await fetchAnalyzeHistory(symbol, resolution)
-          : filterUsRthBars(
-              await fetchTvHistory(symbol, resolution, periodParams.countBack),
-            );
-        const barsForWindow = selectHistoricalBars(tvBars, periodParams);
-
-        console.info(isChanSupportedResolution(resolution) ? "[Chan API history]" : "[TV WS bars]", {
+        console.info("[TV WS bars]", {
           symbol,
           resolution,
           countBack: periodParams.countBack,
-          rthBarsAvailable: tvBars.length,
+          offlineBarsAvailable: offlineBars.length,
+          tvBarsAvailable: tvBars.length,
+          mergedBarsAvailable: mergedBars.length,
           barsReturned: barsForWindow.length,
           firstDataRequest: periodParams.firstDataRequest,
         });
@@ -337,7 +329,7 @@ export function createTvDatafeed() {
       subscriberUID: string,
       onResetCacheNeededCallback?: ResetCacheCallback,
     ): void {
-      if (!isSupportedResolution(resolution)) {
+      if (!isSupportedResolution(resolution) || !isTvFeedResolution(resolution)) {
         console.warn(
           "[TradingView] unsupported realtime resolution",
           resolution,
@@ -356,7 +348,7 @@ export function createTvDatafeed() {
       subscribeTvBars(
         subscriberUID,
         symbol,
-        resolution,
+        toTvFeedResolution(resolution),
         onRealtimeCallback,
         onResetCacheNeededCallback,
       );

@@ -84,12 +84,10 @@ function parseTimeToUnixSec(timeStr: string): number | null {
       }
     }
 
-    // Backend times for US stocks are in US/Eastern, convert to UTC.
-    // Approximate: ET is UTC-5 (EST) or UTC-4 (EDT).
-    // For simplicity match v31's approach: add 4h or 5h offset based on DST.
+    // Keep shape timestamps on the same US/Eastern session timeline used by
+    // the approximate real-time chart bars.
     const isDst = isUsDst(y, m - 1, d);
     const utcOffsetHours = isDst ? 4 : 5;
-
     const ms = Date.UTC(y, m - 1, d, hour + utcOffsetHours, minute, second);
 
     if (!Number.isFinite(ms) || ms <= 0) return null;
@@ -103,18 +101,13 @@ function parseTimeToUnixSec(timeStr: string): number | null {
 function isUsDst(year: number, month: number, day: number): boolean {
   const marchFirst = new Date(Date.UTC(year, 2, 1));
   const marchFirstDay = marchFirst.getUTCDay();
-  const secondSundayMarch =
-    marchFirstDay === 0 ? 8 : 8 + (7 - marchFirstDay);
-
+  const secondSundayMarch = marchFirstDay === 0 ? 8 : 8 + (7 - marchFirstDay);
   const novemberFirst = new Date(Date.UTC(year, 10, 1));
   const novemberFirstDay = novemberFirst.getUTCDay();
-  const firstSundayNovember =
-    novemberFirstDay === 0 ? 1 : 8 - novemberFirstDay;
-
-  const dstStart = Date.UTC(year, 2, secondSundayMarch, 7, 0, 0);
-  const dstEnd = Date.UTC(year, 10, firstSundayNovember, 6, 0, 0);
-  const probe = Date.UTC(year, month, day, 17, 0, 0);
-
+  const firstSundayNovember = novemberFirstDay === 0 ? 1 : 8 - novemberFirstDay;
+  const dstStart = Date.UTC(year, 2, secondSundayMarch, 7);
+  const dstEnd = Date.UTC(year, 10, firstSundayNovember, 6);
+  const probe = Date.UTC(year, month, day, 17);
   return probe >= dstStart && probe < dstEnd;
 }
 

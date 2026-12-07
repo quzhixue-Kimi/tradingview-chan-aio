@@ -85,9 +85,9 @@ export type PivotSrResult = {
 };
 
 /**
- * Resolutions supported by the offline chan backend.
+ * Resolutions supported for Chan analyze and Pivot S/R API requests.
  */
-export const CHAN_SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60"] as const;
+export const CHAN_SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60", "120", "240", "1D"] as const;
 
 export type ChanSupportedResolution =
   (typeof CHAN_SUPPORTED_RESOLUTIONS)[number];
@@ -105,6 +105,9 @@ const RESOLUTION_TO_LEVEL: Record<ChanSupportedResolution, string> = {
   "15": "15M",
   "30": "30M",
   "60": "1H",
+  "120": "2H",
+  "240": "4H",
+  "1D": "1D",
 };
 
 function toLevel(resolution: ChanSupportedResolution): string {

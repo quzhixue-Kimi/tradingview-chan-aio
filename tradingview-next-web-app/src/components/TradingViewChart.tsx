@@ -252,8 +252,12 @@ export default function TradingViewChart({
         // ----------------------------------------------------------------
         let chanRefreshInProgress = false;
         let chanRefreshQueued = false;
+        let chanAnalyzeCache: {
+          key: string;
+          data: Awaited<ReturnType<typeof fetchChanAnalyze>>;
+        } | null = null;
 
-        async function refreshChanOverlay(forceRedraw = false): Promise<void> {
+        async function refreshChanOverlay(): Promise<void> {
           if (chanRefreshInProgress) {
             chanRefreshQueued = true;
             return;
@@ -268,12 +272,15 @@ export default function TradingViewChart({
             return;
           }
 
-          // Study just became enabled, or forced redraw.
-          if (!chanEnabled || forceRedraw) {
+          // Redraw from cached analysis on viewport changes; only fetch again
+          // when the symbol or resolution changes.
+          const res = currentResolution();
+          const key = `${currentTicker()}:${res}`;
+          const cacheChanged = chanAnalyzeCache?.key !== key;
+          const needsRedraw = !chanEnabled || cacheChanged;
+          if (needsRedraw) {
             clearShapes(chart, chanShapeIds);
             chanEnabled = true;
-
-            const res = currentResolution();
 
             if (!isChanSupportedResolution(res)) {
               console.info(
@@ -283,10 +290,31 @@ export default function TradingViewChart({
             }
 
             try {
-              chanRefreshInProgress = true;
-              const data = await fetchChanAnalyze(currentTicker(), res);
+              let data = chanAnalyzeCache?.key === key ? chanAnalyzeCache.data : null;
+              if (!data) {
+                chanRefreshInProgress = true;
+                data = await fetchChanAnalyze(currentTicker(), res);
+                chanAnalyzeCache = { key, data };
+              }
               if (disposed) return;
 
+            } catch (err) {
+              console.error("[Chan Theory] fetch/draw failed", err);
+            } finally {
+              chanRefreshInProgress = false;
+              if (chanRefreshQueued && !disposed) {
+                chanRefreshQueued = false;
+                void refreshChanOverlay();
+              }
+            }
+          }
+
+          // Shapes are deliberately limited to the current viewport. Recreate
+          // them from the full cached API result whenever the user pans/zooms.
+          if (!disposed && chanEnabled && chanAnalyzeCache?.key === key) {
+            clearShapes(chart, chanShapeIds);
+            try {
+              const data = chanAnalyzeCache.data;
               const newIds = await drawChanTheory(
                 chart,
                 data.raw_kline_list,
@@ -295,23 +323,16 @@ export default function TradingViewChart({
                 data.bsp_list,
                 chart.getVisibleRange?.() ?? null,
               );
-
               chanShapeIds.push(...newIds);
-
               console.info("[Chan Theory] drawn", {
                 bi: data.bi_list.length,
                 zs: data.zs_list.length,
                 bsp: data.bsp_list.length,
                 shapes: newIds.length,
+                visibleRange: chart.getVisibleRange?.() ?? null,
               });
             } catch (err) {
-              console.error("[Chan Theory] fetch/draw failed", err);
-            } finally {
-              chanRefreshInProgress = false;
-              if (chanRefreshQueued && !disposed) {
-                chanRefreshQueued = false;
-                void refreshChanOverlay(true);
-              }
+              console.error("[Chan Theory] draw failed", err);
             }
           }
         }
@@ -340,6 +361,11 @@ export default function TradingViewChart({
               console.info(
                 `[Pivot S/R] resolution ${res} not supported by backend, skipping.`,
               );
+              return;
+            }
+
+            if (res === "3") {
+              console.info("[Pivot S/R] resolution 3 is not supported by the backend, skipping.");
               return;
             }
 
@@ -377,6 +403,7 @@ export default function TradingViewChart({
           }
           clearShapes(chart, chanShapeIds);
           chanEnabled = false;
+          chanAnalyzeCache = null;
 
           clearShapes(chart, pivotShapeIds);
           pivotEnabled = false;
@@ -391,7 +418,7 @@ export default function TradingViewChart({
           }
           visibleRangeRefreshTimer = window.setTimeout(() => {
             visibleRangeRefreshTimer = null;
-            void refreshChanOverlay(true);
+            void refreshChanOverlay();
           }, 150);
         };
         chart.onVisibleRangeChanged().subscribe(null, onVisibleRangeChanged);
@@ -406,7 +433,7 @@ export default function TradingViewChart({
         pollTimer = window.setInterval(() => {
           if (disposed) return;
 
-          void refreshChanOverlay(firstPoll);
+          void refreshChanOverlay();
           void refreshPivotOverlay(firstPoll);
 
           firstPoll = false;
