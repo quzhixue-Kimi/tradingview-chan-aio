@@ -355,6 +355,15 @@ async fn fetch_yahoo_klines(
         };
         let mut time = market_naive_datetime(timestamps[idx])?;
 
+        if level == "1d" {
+            // Match Python's daily natural key instead of keeping Yahoo's
+            // market-open timestamp as a distinct row for the same day.
+            time = time
+                .date()
+                .and_hms_opt(0, 0, 0)
+                .context("invalid daily timestamp")?;
+        }
+
         // Yahoo intraday timestamps are bar starts, while kline stores bar ends.
         if matches!(level, "15m" | "30m" | "1h") {
             let (hour, minute) = (time.hour(), time.minute());

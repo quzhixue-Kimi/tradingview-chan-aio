@@ -38,6 +38,19 @@ class COfflineUsDailyCsvAPI(CCommonStockApi):
         f"begin={self.begin_date}, end={self.end_date}"
       )
 
+    # The DB can contain the same daily bar under both midnight and 09:30
+    # timestamps. CTime below intentionally drops the time component, so
+    # deduplicate by trading date before yielding bars to Chan.
+    df = df.copy()
+    df["time"] = pd.to_datetime(df["time"], errors="coerce")
+    df["_trade_date"] = df["time"].dt.date
+    df = (
+      df.dropna(subset=["time"])
+      .sort_values("time")
+      .drop_duplicates(subset=["_trade_date"], keep="last")
+      .reset_index(drop=True)
+    )
+
     for _, row in df.iterrows():
       dt = row["time"]
       item = {

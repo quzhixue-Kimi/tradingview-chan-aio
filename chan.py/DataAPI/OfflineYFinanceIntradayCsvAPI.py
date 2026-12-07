@@ -78,3 +78,7 @@ class COfflineYFinance30MCsvAPI(_BaseOfflineYFinanceIntradayCsvAPI):
 
 class COfflineYFinance15MCsvAPI(_BaseOfflineYFinanceIntradayCsvAPI):
   TIMEFRAME = "15m"
+
+
+class COfflineYFinance3MCsvAPI(_BaseOfflineYFinanceIntradayCsvAPI):
+  TIMEFRAME = "3m"

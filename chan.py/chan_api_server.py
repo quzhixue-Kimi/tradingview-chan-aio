@@ -12,7 +12,13 @@ from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from datetime import date
-from db import engine, get_cached, set_cached, delete_old_cache_for_code
+from db import (
+  api_response_cache,
+  engine,
+  get_cached,
+  set_cached,
+  delete_old_cache_for_code,
+)
 
 import kline_store
 
@@ -44,7 +50,7 @@ if not logger.handlers:
   logger.addHandler(stream_handler)
 logger.propagate = False
 
-LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M"]
+LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
 
 # =========================
 # Pydantic models
@@ -53,7 +59,7 @@ LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M"]
 
 class ChanAnalyzeRequest(BaseModel):
   code: str = Field(..., description="美股代码，例如 TSLA")
-  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H")
+  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H / 30M / 15M / 3M")
 
 
 class RawKLineItem(BaseModel):
@@ -234,13 +240,22 @@ def build_chan_from_csv(code: str, level: LevelType):
     kl_type = KL_TYPE.K_DAY
     data_src = "custom:OfflineUsDailyCsvAPI.COfflineUsDailyCsvAPI"
   else:
-    kl_type = KL_TYPE.K_60M
+    kl_type_map = {
+      "1H": KL_TYPE.K_60M,
+      "2H": KL_TYPE.K_60M,
+      "4H": KL_TYPE.K_60M,
+      "30M": KL_TYPE.K_60M,
+      "15M": KL_TYPE.K_60M,
+      "3M": KL_TYPE.K_3M,
+    }
+    kl_type = kl_type_map[level]
     data_src_map = {
       "1H": "COfflineYFinance1HCsvAPI",
       "2H": "COfflineYFinance2HCsvAPI",
       "4H": "COfflineYFinance4HCsvAPI",
       "30M": "COfflineYFinance30MCsvAPI",
       "15M": "COfflineYFinance15MCsvAPI",
+      "3M": "COfflineYFinance3MCsvAPI",
     }
     data_src = f"custom:OfflineYFinanceIntradayCsvAPI.{data_src_map[level]}"
 
@@ -373,14 +388,24 @@ def extract_chan_data(code: str, level: LevelType, cache_path: str) -> ChanAnaly
   for ck in ck_list:
     for klu in getattr(ck, "lst", []):
       klu_time = _norm_time(getattr(klu, "time", ""))
+      open_price = _safe_float(getattr(klu, "open", None))
+      high_price = _safe_float(getattr(klu, "high", None))
+      low_price = _safe_float(getattr(klu, "low", None))
+      close_price = _safe_float(getattr(klu, "close", None))
+      if None in (open_price, high_price, low_price, close_price):
+        logger.warning(
+          "[CHAN] skip invalid raw kline code=%s level=%s time=%s",
+          code, level, klu_time,
+        )
+        continue
       raw_kline_list.append(
         RawKLineItem(
           idx=int(getattr(klu, "idx", -1)),
           time=klu_time,
-          open=float(getattr(klu, "open")),
-          high=float(getattr(klu, "high")),
-          low=float(getattr(klu, "low")),
-          close=float(getattr(klu, "close")),
+          open=open_price,
+          high=high_price,
+          low=low_price,
+          close=close_price,
           volume=_safe_float(
             getattr(getattr(klu, "trade_info", None), "metric", {}).get("volume")
           ),
@@ -566,7 +591,22 @@ def analyze_chan(req: ChanAnalyzeRequest):
     with engine.connect() as conn:
       cached = get_cached(conn, code, level, "analyze", today)
       if cached is not None:
-        return ChanAnalyzeResponse(**cached)
+        try:
+          return ChanAnalyzeResponse(**cached)
+        except Exception as cache_error:
+          logger.warning(
+            "[CACHE] invalid analyze cache code=%s level=%s; recomputing: %s",
+            code, level, cache_error,
+          )
+          with engine.begin() as write_conn:
+            write_conn.execute(
+              api_response_cache.delete().where(
+                api_response_cache.c.code == code,
+                api_response_cache.c.level == level,
+                api_response_cache.c.endpoint == "analyze",
+                api_response_cache.c.today == today,
+              )
+            )
 
     # Delete old cache entries for this code before calculating new data
     with engine.begin() as conn:
