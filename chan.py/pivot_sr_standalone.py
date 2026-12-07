@@ -44,7 +44,7 @@ def main() -> None:
   parser = argparse.ArgumentParser(description="Pivot S/R 指标独立测试工具")
   parser.add_argument("--code", default=None, help="股票代码，例如 TSLA（--csv模式下不需要）")
   parser.add_argument(
-    "--level", default=None, help="级别：1D/1H/2H/4H/30M/15M（--csv模式下不需要）"
+    "--level", default=None, help="级别：1D/1H/2H/4H/30M/15M/3M（--csv模式下不需要）"
   )
   parser.add_argument(
     "--update",

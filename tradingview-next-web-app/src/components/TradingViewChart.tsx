@@ -364,11 +364,6 @@ export default function TradingViewChart({
               return;
             }
 
-            if (res === "3") {
-              console.info("[Pivot S/R] resolution 3 is not supported by the backend, skipping.");
-              return;
-            }
-
             try {
               const data = await fetchPivotSr(currentTicker(), res);
               if (disposed) return;
