@@ -86,12 +86,13 @@ DEFAULT_SYMBOLS = [
   "MU",
   "AVGO",
   "ORCL",
-  "BTC-USD",
-  "ETH-USD",
+  "MRNA",
   "YINN",
   "YANG",
+  "QQQ",
+  "SPY",
 ]
-DEFAULT_LEVELS: list[LevelType] = ["1D", "1H", "2H", "4H", "30M", "15M"]
+DEFAULT_LEVELS: list[LevelType] = ["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
 
 scheduler = None
 
