@@ -89,6 +89,21 @@ function formatUtcForChanShapes(timestampMs: number): string {
   return `${value("year")}-${value("month")}-${value("day")} ${value("hour")}:${value("minute")}:${value("second")}`;
 }
 
+/**
+ * Compare two chart viewports.
+ *
+ * The chart reports fractional from/to values while a zoom is animating, so an
+ * exact comparison would keep triggering redraws. A sub-second delta is not
+ * visually meaningful for shape clipping.
+ */
+function isSameChartRange(
+  a: { from: number; to: number } | null,
+  b: { from: number; to: number } | null,
+): boolean {
+  if (a == null || b == null) return a === b;
+  return Math.abs(a.from - b.from) < 0.5 && Math.abs(a.to - b.to) < 0.5;
+}
+
 function loadChartingLibrary(): Promise<void> {
   if (window.TradingView) {
     return Promise.resolve();
@@ -270,6 +285,10 @@ export default function TradingViewChart({
           data: Awaited<ReturnType<typeof fetchChanAnalyze>>;
         } | null = null;
         let chanOfflineShapeIds: ShapeId[] = [];
+        // Viewport the current offline shapes were clipped for. The study poller
+        // runs every STUDY_POLL_MS; without this guard the whole overlay would
+        // be cleared and rebuilt on every tick even when nothing moved.
+        let chanDrawnRange: { from: number; to: number } | null = null;
 
         async function refreshChanOverlay(): Promise<void> {
           if (chanRefreshInProgress) {
@@ -282,6 +301,7 @@ export default function TradingViewChart({
             if (chanEnabled) {
               clearShapes(chart, chanShapeIds);
               chanOfflineShapeIds = [];
+              chanDrawnRange = null;
               chanEnabled = false;
             }
             return;
@@ -293,22 +313,31 @@ export default function TradingViewChart({
           const key = `${currentTicker()}:${res}`;
           const cacheChanged = chanAnalyzeCache?.key !== key;
           const needsRedraw = !chanEnabled || cacheChanged;
-          if (needsRedraw) {
-            clearShapes(chart, chanShapeIds);
-            chanOfflineShapeIds = [];
-            chanEnabled = true;
+          const visibleRange = chart.getVisibleRange?.() ?? null;
 
-            if (!isChanSupportedResolution(res)) {
-              console.info(
-                `[Chan Theory] resolution ${res} not supported by backend, skipping.`,
-              );
-              return;
-            }
+          if (!needsRedraw && isSameChartRange(visibleRange, chanDrawnRange)) {
+            // Cached shapes already match this viewport; skip the rebuild.
+            return;
+          }
 
-            try {
-              let data = chanAnalyzeCache?.key === key ? chanAnalyzeCache.data : null;
+          chanRefreshInProgress = true;
+          try {
+            if (needsRedraw) {
+              clearShapes(chart, chanShapeIds);
+              chanOfflineShapeIds = [];
+              chanDrawnRange = null;
+              chanEnabled = true;
+
+              if (!isChanSupportedResolution(res)) {
+                console.info(
+                  `[Chan Theory] resolution ${res} not supported by backend, skipping.`,
+                );
+                return;
+              }
+
+              let data =
+                chanAnalyzeCache?.key === key ? chanAnalyzeCache.data : null;
               if (!data) {
-                chanRefreshInProgress = true;
                 data = await fetchChanAnalyze(currentTicker(), res);
                 chanAnalyzeCache = { key, data };
               }
@@ -322,26 +351,16 @@ export default function TradingViewChart({
                 data.bi_list,
                 data.zs_list,
                 data.bsp_list,
-                chart.getVisibleRange?.() ?? null,
+                visibleRange,
               );
               if (disposed) return;
               chanOfflineShapeIds = offlineIds;
               chanShapeIds.push(...offlineIds);
-
-            } catch (err) {
-              console.error("[Chan Theory] fetch/draw failed", err);
-            } finally {
-              chanRefreshInProgress = false;
-              if (chanRefreshQueued && !disposed) {
-                chanRefreshQueued = false;
-                void refreshChanOverlay();
-              }
-            }
-          } else if (!disposed && chanEnabled && chanAnalyzeCache?.key === key) {
-            // Shapes are deliberately limited to the current viewport. Recreate
-            // them from the full cached API result whenever the user pans/zooms.
-            clearShapes(chart, chanShapeIds);
-            try {
+              chanDrawnRange = visibleRange;
+            } else if (chanAnalyzeCache) {
+              // Shapes are deliberately limited to the current viewport. Recreate
+              // them from the full cached API result whenever the user pans/zooms.
+              clearShapes(chart, chanShapeIds);
               const data = chanAnalyzeCache.data;
               const newIds = await drawChanTheory(
                 chart,
@@ -349,19 +368,27 @@ export default function TradingViewChart({
                 data.bi_list,
                 data.zs_list,
                 data.bsp_list,
-                chart.getVisibleRange?.() ?? null,
+                visibleRange,
               );
+              if (disposed) return;
               chanOfflineShapeIds = newIds;
               chanShapeIds.push(...newIds);
+              chanDrawnRange = visibleRange;
               console.info("[Chan Theory] drawn", {
                 bi: data.bi_list.length,
                 zs: data.zs_list.length,
                 bsp: data.bsp_list.length,
                 shapes: newIds.length,
-                visibleRange: chart.getVisibleRange?.() ?? null,
+                visibleRange,
               });
-            } catch (err) {
-              console.error("[Chan Theory] draw failed", err);
+            }
+          } catch (err) {
+            console.error("[Chan Theory] fetch/draw failed", err);
+          } finally {
+            chanRefreshInProgress = false;
+            if (chanRefreshQueued && !disposed) {
+              chanRefreshQueued = false;
+              void refreshChanOverlay();
             }
           }
         }
@@ -427,6 +454,8 @@ export default function TradingViewChart({
           }
           clearShapes(chart, chanShapeIds);
           chanOfflineShapeIds = [];
+          chanDrawnRange = null;
+          chanRefreshQueued = false;
           chanEnabled = false;
           chanAnalyzeCache = null;
 
