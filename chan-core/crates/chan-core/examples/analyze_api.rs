@@ -63,6 +63,43 @@ struct KlineUpsert {
 #[derive(Clone)]
 struct AppState {
     database_url: String,
+    db_client: Arc<tokio::sync::RwLock<Option<Arc<Client>>>>,
+}
+
+fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db_err) = err.as_db_error() {
+        let mut msg = format!(
+            "pg {} [{}]: {}",
+            db_err.severity(),
+            db_err.code().code(),
+            db_err.message()
+        );
+        if let Some(detail) = db_err.detail() {
+            msg.push_str(&format!(" | detail: {detail}"));
+        }
+        if let Some(hint) = db_err.hint() {
+            msg.push_str(&format!(" | hint: {hint}"));
+        }
+        if let Some(where_) = db_err.where_() {
+            msg.push_str(&format!(" | where: {where_}"));
+        }
+        msg
+    } else {
+        format!("{err:?}")
+    }
+}
+
+fn format_anyhow_error(err: &anyhow::Error) -> String {
+    let mut base = format!("{err:#}");
+    for cause in err.chain() {
+        if let Some(pg_err) = cause.downcast_ref::<tokio_postgres::Error>() {
+            let detail = format_pg_error(pg_err);
+            if !base.contains(&detail) {
+                base.push_str(&format!(" ({detail})"));
+            }
+        }
+    }
+    base
 }
 
 struct DbKlineRow {
@@ -409,27 +446,72 @@ async fn upsert_klines(client: &Client, code: &str, level: &str, rows: &[KlineUp
     if rows.is_empty() {
         return Ok(0);
     }
+
+    // Deduplicate by timestamp (keeping the last row for each time) so PostgreSQL
+    // ON CONFLICT DO UPDATE does not fail with "cannot affect row a second time".
+    let mut deduped = std::collections::BTreeMap::new();
+    for row in rows {
+        deduped.insert(row.time, row);
+    }
+
+    let mut times = Vec::with_capacity(deduped.len());
+    let mut opens = Vec::with_capacity(deduped.len());
+    let mut highs = Vec::with_capacity(deduped.len());
+    let mut lows = Vec::with_capacity(deduped.len());
+    let mut closes = Vec::with_capacity(deduped.len());
+    let mut volumes = Vec::with_capacity(deduped.len());
+
+    for row in deduped.values() {
+        times.push(row.time);
+        opens.push(row.open);
+        highs.push(row.high);
+        lows.push(row.low);
+        closes.push(row.close);
+        volumes.push(row.volume);
+    }
+
     const SQL: &str = r#"
         INSERT INTO kline (code, level, "time", open, high, low, close, volume)
-        VALUES (
-            $1, $2, $3,
-            ($4::double precision)::numeric,
-            ($5::double precision)::numeric,
-            ($6::double precision)::numeric,
-            ($7::double precision)::numeric,
-            $8
-        )
+        SELECT
+            $1,
+            $2,
+            u.t,
+            u.o::numeric,
+            u.h::numeric,
+            u.l::numeric,
+            u.c::numeric,
+            u.v
+        FROM UNNEST(
+            $3::timestamp[],
+            $4::double precision[],
+            $5::double precision[],
+            $6::double precision[],
+            $7::double precision[],
+            $8::bigint[]
+        ) AS u(t, o, h, l, c, v)
         ON CONFLICT (code, level, "time") DO UPDATE SET
             open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
             close = EXCLUDED.close, volume = EXCLUDED.volume, updated_at = now()
         "#;
-    for row in rows {
-        client.execute(
+
+    let affected = client
+        .execute(
             SQL,
-            &[&code, &level, &row.time, &row.open, &row.high, &row.low, &row.close, &row.volume],
-        ).await?;
-    }
-    Ok(rows.len() as u64)
+            &[
+                &code,
+                &level,
+                &times.as_slice(),
+                &opens.as_slice(),
+                &highs.as_slice(),
+                &lows.as_slice(),
+                &closes.as_slice(),
+                &volumes.as_slice(),
+            ],
+        )
+        .await
+        .with_context(|| format!("failed upserting klines for code={code} level={level}"))?;
+
+    Ok(affected)
 }
 
 async fn update_yahoo_level(
@@ -588,6 +670,28 @@ async fn connect_db(database_url: &str) -> Result<Client> {
     }
 }
 
+async fn get_db_client(state: &AppState) -> Result<Arc<Client>> {
+    {
+        let guard = state.db_client.read().await;
+        if let Some(client) = guard.as_ref() {
+            if !client.is_closed() {
+                return Ok(Arc::clone(client));
+            }
+        }
+    }
+
+    let mut guard = state.db_client.write().await;
+    if let Some(client) = guard.as_ref() {
+        if !client.is_closed() {
+            return Ok(Arc::clone(client));
+        }
+    }
+
+    let client = Arc::new(connect_db(&state.database_url).await?);
+    *guard = Some(Arc::clone(&client));
+    Ok(client)
+}
+
 async fn get_cached(
     client: &Client,
     code: &str,
@@ -618,7 +722,10 @@ async fn get_cached(
         }
         Ok(None) => None,
         Err(err) => {
-            eprintln!("Cache read error: {err}");
+            eprintln!(
+                "Cache read error (code={code}, level={level}, today={today}): {}",
+                format_pg_error(&err)
+            );
             None
         }
     }
@@ -631,7 +738,10 @@ async fn delete_old_cache_for_code(client: &Client, code: &str, today: NaiveDate
     "#;
 
     if let Err(err) = client.execute(SQL, &[&code, &today]).await {
-        eprintln!("Cache cleanup error (code={code}, today={today}): {err}");
+        eprintln!(
+            "Cache cleanup error (code={code}, today={today}): {}",
+            format_pg_error(&err)
+        );
     }
 }
 
@@ -663,7 +773,10 @@ async fn set_cached(
         .execute(SQL, &[&code, &level, &endpoint, &today, &content_str])
         .await
     {
-        eprintln!("Cache write error: {err}");
+        eprintln!(
+            "Cache write error (code={code}, level={level}, today={today}): {}",
+            format_pg_error(&err)
+        );
     }
 }
 
@@ -882,7 +995,7 @@ async fn analyze(state: &AppState, req: AnalyzeRequest) -> Result<Value> {
     let (freq, db_level, resp_level) = parse_level(&req.level)?;
     let today = Local::now().date_naive();
 
-    let client = connect_db(&state.database_url).await?;
+    let client = get_db_client(state).await?;
 
     // ---- 1. 查询当天 api_response_cache ----
     if let Some(cached) = get_cached(&client, &symbol, resp_level, CACHE_ENDPOINT, today).await {
@@ -929,15 +1042,19 @@ async fn analyze_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AnalyzeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let code = payload.code.clone();
+    let level = payload.level.clone();
     analyze(&state, payload)
         .await
         .map(Json)
         .map_err(|error| {
+            let detail = format_anyhow_error(&error);
+            eprintln!("Analyze error (code={code}, level={level}): {detail}");
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "code": 400,
-                    "message": error.to_string(),
+                    "message": detail,
                     "data": null
                 })),
             )
@@ -947,7 +1064,10 @@ async fn analyze_handler(
 #[tokio::main]
 async fn main() -> Result<()> {
     let database_url = load_database_url()?;
-    let state = Arc::new(AppState { database_url });
+    let state = Arc::new(AppState {
+        database_url,
+        db_client: Arc::new(tokio::sync::RwLock::new(None)),
+    });
     let app = Router::new()
         .route("/api/chan/analyze", post(analyze_handler))
         .with_state(state);

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
+import logging
 import subprocess
 import sys
 import threading
@@ -12,6 +13,8 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+logger = logging.getLogger("chan_api.backtest")
 
 router = APIRouter()
 
@@ -103,6 +106,27 @@ class BacktestRunRequest(BaseModel):
     default=None,
     description="覆盖策略默认超时秒数",
   )
+  async_mode: bool = Field(
+    default=False,
+    description="是否异步后台执行并立即返回",
+  )
+  notify_after_finish: bool = Field(
+    default=False,
+    description="异步回测完成后是否自动执行聚合、邮件/Telegram通知与队列生成",
+  )
+  notify_aggregate: str = Field(
+    default="bystock",
+    description="通知聚合模式: byrule 或 bystock",
+  )
+  notify_enabled: bool = Field(default=True, description="是否启用通知发送")
+  notify_dry_run: bool = Field(default=False)
+  notify_only_has_signal: bool = Field(default=False)
+  notify_only_whitelist_event_types: bool = Field(default=True)
+  notify_include_empty_summary: bool = Field(default=False)
+  notify_deduplicate: bool = Field(default=True)
+  notify_resend_existing: bool = Field(default=False)
+  notify_limit: int | None = Field(default=None)
+  notify_digest_file: str | None = Field(default=None)
 
 
 class StrategyRunResult(BaseModel):
@@ -126,6 +150,7 @@ class BacktestRunData(BaseModel):
   run_mode: str
   requested_strategies: list[str]
   note: str | None = None
+  status: str = "completed"
   results: list[StrategyRunResult]
 
 
@@ -391,6 +416,104 @@ def list_backtest_strategies():
   return StrategyListResponse(code=0, message="ok", data=data)
 
 
+def _execute_strategies(
+  strategy_items: list[StrategyRegistryItem],
+  timeout_seconds: int | None,
+) -> list[StrategyRunResult]:
+  results_map: dict = {}
+  with ThreadPoolExecutor(max_workers=len(strategy_items)) as executor:
+    futures = {
+      executor.submit(_run_one_strategy, item, timeout_seconds): item.strategy_id
+      for item in strategy_items
+    }
+    for future in as_completed(futures):
+      sid = futures[future]
+      results_map[sid] = future.result()
+
+  return [results_map[item.strategy_id] for item in strategy_items]
+
+
+def _run_post_backtest_tasks(req: BacktestRunRequest, requested_strategies: list[str]) -> None:
+  try:
+    from daily_workflow_scheduler import (
+      WorkflowConfig,
+      generate_queue_step,
+      run_notify_step,
+    )
+
+    config = WorkflowConfig(
+      base_url="http://127.0.0.1:8001",
+      symbols=[],
+      levels=[],
+      backtest_strategy_id=req.strategy_id or "v7_bi",
+      timezone="Asia/Shanghai",
+      cron_hour=9,
+      cron_minute=30,
+      notify_enabled=req.notify_enabled,
+      notify_dry_run=req.notify_dry_run,
+      notify_only_has_signal=req.notify_only_has_signal,
+      notify_only_whitelist_event_types=req.notify_only_whitelist_event_types,
+      notify_include_empty_summary=req.notify_include_empty_summary,
+      notify_deduplicate=req.notify_deduplicate,
+      notify_resend_existing=req.notify_resend_existing,
+      notify_limit=req.notify_limit,
+      notify_digest_file=req.notify_digest_file,
+    )
+    notify_strategies = list(requested_strategies)
+
+    if req.notify_aggregate == "bystock":
+      try:
+        script = BASE_DIR / "scripts" / "aggregate_signals.py"
+        today = datetime.utcnow().strftime("%Y/%m/%d")
+        out_dir = BASE_DIR / "results" / "aggregated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, str(script), "--date", today, "--out", str(out_dir)]
+        logger.info("[BACKTEST-BG][AGGREGATE] running: %s", " ".join(cmd))
+        subprocess.run(cmd, check=True)
+        agg_file = (
+          out_dir
+          / f"market_aggregated_signal_digest_bystock_{today.replace('/', '-')}.csv"
+        )
+        if agg_file.exists():
+          config.notify_digest_file = str(agg_file)
+          notify_strategies = ["bystock"]
+          logger.info("[BACKTEST-BG][AGGREGATE] generated: %s", agg_file)
+        else:
+          logger.warning("[BACKTEST-BG][AGGREGATE] digest not found: %s", agg_file)
+      except Exception:
+        logger.exception("[BACKTEST-BG][AGGREGATE] aggregation failed")
+
+    run_notify_step(config, notify_strategies)
+    generate_queue_step(config)
+  except Exception:
+    logger.exception("[BACKTEST-BG] post-backtest notify/queue failed")
+
+
+def _run_backtest_background(
+  req: BacktestRunRequest,
+  strategy_items: list[StrategyRegistryItem],
+) -> None:
+  global _IS_RUNNING
+  requested = [item.strategy_id for item in strategy_items]
+  try:
+    logger.info("[BACKTEST-BG] started strategies=%s note=%s", requested, req.note)
+    results = _execute_strategies(strategy_items, req.timeout_seconds)
+    success_count = sum(1 for x in results if x.success)
+    logger.info(
+      "[BACKTEST-BG] finished: %s/%s success strategies=%s",
+      success_count,
+      len(results),
+      requested,
+    )
+    if req.notify_after_finish:
+      _run_post_backtest_tasks(req, requested)
+  except Exception:
+    logger.exception("[BACKTEST-BG] unexpected error strategies=%s", requested)
+  finally:
+    with _RUN_LOCK:
+      _IS_RUNNING = False
+
+
 @router.post("/api/chan/backtest", response_model=BacktestRunResponse)
 def run_backtest(req: BacktestRunRequest):
   global _IS_RUNNING
@@ -403,24 +526,34 @@ def run_backtest(req: BacktestRunRequest):
       raise HTTPException(status_code=409, detail="已有回测任务正在运行，请稍后再试")
     _IS_RUNNING = True
 
+  started_async = False
   try:
     strategy_ids = _resolve_strategy_ids(req)
     strategy_items = _validate_strategy_ids(strategy_ids)
-
-    results_map: dict = {}
-    with ThreadPoolExecutor(max_workers=len(strategy_items)) as executor:
-      futures = {
-        executor.submit(_run_one_strategy, item, req.timeout_seconds): item.strategy_id
-        for item in strategy_items
-      }
-      for future in as_completed(futures):
-        sid = futures[future]
-        results_map[sid] = future.result()
-
-    # 保持原来的顺序（v6→v7→v8→v9），不按完成顺序
-    results = [results_map[item.strategy_id] for item in strategy_items]
-
     requested = [item.strategy_id for item in strategy_items]
+
+    if req.async_mode:
+      worker = threading.Thread(
+        target=_run_backtest_background,
+        args=(req, strategy_items),
+        name="backtest-bg-worker",
+        daemon=True,
+      )
+      worker.start()
+      started_async = True
+      return BacktestRunResponse(
+        code=0,
+        message="backtest accepted (running in background)",
+        data=BacktestRunData(
+          run_mode=req.run_mode,
+          requested_strategies=requested,
+          note=req.note,
+          status="accepted",
+          results=[],
+        ),
+      )
+
+    results = _execute_strategies(strategy_items, req.timeout_seconds)
     success_count = sum(1 for x in results if x.success)
     message = f"backtest finished: {success_count}/{len(results)} success"
 
@@ -431,6 +564,7 @@ def run_backtest(req: BacktestRunRequest):
         run_mode=req.run_mode,
         requested_strategies=requested,
         note=req.note,
+        status="completed",
         results=results,
       ),
     )
@@ -442,8 +576,9 @@ def run_backtest(req: BacktestRunRequest):
   except Exception as e:
     raise HTTPException(status_code=500, detail=str(e))
   finally:
-    with _RUN_LOCK:
-      _IS_RUNNING = False
+    if not started_async:
+      with _RUN_LOCK:
+        _IS_RUNNING = False
 
 
 @router.get("/api/chan/backtest/results", response_model=BacktestResultsResponse)

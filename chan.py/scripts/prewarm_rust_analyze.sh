@@ -14,7 +14,7 @@ symbols=(
   AAPL TSLA NVDA COIN PLTR HOOD OKLO SOXL AMD MU AVGO ORCL MRNA
   YINN YANG QQQ SPY
 )
-levels=(15m 30m 1h 2h 4h 1d)
+levels=(3m 15m 30m 1h 2h 4h 1d)
 
 total=$((${#symbols[@]} * ${#levels[@]}))
 completed=0

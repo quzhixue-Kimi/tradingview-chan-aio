@@ -27,7 +27,7 @@ except Exception:
   BlockingScheduler = None
   CronTrigger = None
 
-LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M"]
+LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = "/tmp/daily_workflow_scheduler.log"
@@ -123,6 +123,7 @@ class WorkflowConfig:
 
   retry_delay_hours: int = 1
   retry_max_attempts: int = 3
+  skip_backtest: bool = False
 
 
 def normalize_bool(v) -> bool:
@@ -742,11 +743,26 @@ def run_backtest_step(config: WorkflowConfig, note: str | None = None) -> dict:
     "run_mode": "batch",
     "strategy_ids": list(_DESIRED_STRATEGIES),
     "note": note or f"scheduled workflow {_now_str(config.timezone)}",
+    "async_mode": True,
+    "notify_after_finish": True,
+    "notify_aggregate": getattr(config, "notify_aggregate", "bystock"),
+    "notify_enabled": config.notify_enabled,
+    "notify_dry_run": config.notify_dry_run,
+    "notify_only_has_signal": config.notify_only_has_signal,
+    "notify_only_whitelist_event_types": config.notify_only_whitelist_event_types,
+    "notify_include_empty_summary": config.notify_include_empty_summary,
+    "notify_deduplicate": config.notify_deduplicate,
+    "notify_resend_existing": config.notify_resend_existing,
+    "notify_limit": config.notify_limit,
+    "notify_digest_file": config.notify_digest_file,
   }
   logger.info(
-    "[BACKTEST] request run_mode=batch strategy_ids=%s", payload["strategy_ids"]
+    "[BACKTEST] request run_mode=batch async_mode=True strategy_ids=%s",
+    payload["strategy_ids"],
   )
-  resp = _post_json(backtest_url, payload, timeout=max(config.request_timeout, 1800))
+  resp = _post_json(
+    backtest_url, payload, timeout=min(max(config.request_timeout, 60), 90)
+  )
   if not resp.ok:
     logger.error(
       "[BACKTEST] fail status=%s response=%s", resp.status_code, resp.text[:2000]
@@ -756,7 +772,12 @@ def run_backtest_step(config: WorkflowConfig, note: str | None = None) -> dict:
     )
   data = resp.json()
   requested = data.get("data", {}).get("requested_strategies", []) or []
-  logger.info("[BACKTEST] ok run_mode=batch requested_strategies=%s", requested)
+  status = data.get("data", {}).get("status", "completed")
+  logger.info(
+    "[BACKTEST] ok run_mode=batch status=%s requested_strategies=%s",
+    status,
+    requested,
+  )
   logger.debug("[BACKTEST] response=%s", json.dumps(data, ensure_ascii=False)[:4000])
 
   return data
@@ -909,40 +930,56 @@ def run_daily_workflow(config: WorkflowConfig) -> dict:
 
   pivot_sr_result = run_pivot_sr_step(config)
 
-  backtest_result = run_backtest_step(config)
-  requested_strategies = (
-    backtest_result.get("data", {}).get("requested_strategies", []) or []
-  )
-
-  if getattr(config, "notify_aggregate", "byrule") == "bystock":
-    try:
-      import subprocess
-
-      script = Path(__file__).resolve().parent / "scripts" / "aggregate_signals.py"
-      today = datetime.utcnow().strftime("%Y/%m/%d")
-      out_dir = Path(__file__).resolve().parent / "results" / "aggregated"
-      out_dir.mkdir(parents=True, exist_ok=True)
-      cmd = ["python3", str(script), "--date", today, "--out", str(out_dir)]
-      logger.info("[AGGREGATE] running aggregation script: %s", " ".join(cmd))
-      subprocess.run(cmd, check=True)
-      agg_file = (
-        out_dir
-        / f"market_aggregated_signal_digest_bystock_{today.replace('/', '-')}.csv"
+  if config.skip_backtest:
+    logger.info("[WORKFLOW] skip_backtest=True, skipping backtest/notify/queue")
+    backtest_result = {"skipped": True, "status": "skipped"}
+    notify_result = {"skipped": True, "reason": "skip_backtest=True"}
+  else:
+    backtest_result = run_backtest_step(config)
+    backtest_status = backtest_result.get("data", {}).get("status", "completed")
+    if backtest_status == "accepted":
+      logger.info(
+        "[WORKFLOW] backtest accepted asynchronously; notify and queue will run on server after backtest completes"
       )
-      if agg_file.exists():
-        config.notify_digest_file = str(agg_file)
-        requested_strategies = ["bystock"]
-        logger.info("[AGGREGATE] aggregated digest generated: %s", agg_file)
-      else:
-        logger.warning(
-          "[AGGREGATE] aggregated digest not found after script run: %s", agg_file
-        )
-    except Exception as e:
-      logger.exception("[AGGREGATE] aggregation failed: %s", e)
+      notify_result = {
+        "async": True,
+        "skipped": False,
+        "reason": "handled by backtest background worker",
+      }
+    else:
+      requested_strategies = (
+        backtest_result.get("data", {}).get("requested_strategies", []) or []
+      )
 
-  notify_result = run_notify_step(config, requested_strategies)
+      if getattr(config, "notify_aggregate", "byrule") == "bystock":
+        try:
+          import subprocess
 
-  generate_queue_step(config)
+          script = Path(__file__).resolve().parent / "scripts" / "aggregate_signals.py"
+          today = datetime.utcnow().strftime("%Y/%m/%d")
+          out_dir = Path(__file__).resolve().parent / "results" / "aggregated"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          cmd = ["python3", str(script), "--date", today, "--out", str(out_dir)]
+          logger.info("[AGGREGATE] running aggregation script: %s", " ".join(cmd))
+          subprocess.run(cmd, check=True)
+          agg_file = (
+            out_dir
+            / f"market_aggregated_signal_digest_bystock_{today.replace('/', '-')}.csv"
+          )
+          if agg_file.exists():
+            config.notify_digest_file = str(agg_file)
+            requested_strategies = ["bystock"]
+            logger.info("[AGGREGATE] aggregated digest generated: %s", agg_file)
+          else:
+            logger.warning(
+              "[AGGREGATE] aggregated digest not found after script run: %s", agg_file
+            )
+        except Exception as e:
+          logger.exception("[AGGREGATE] aggregation failed: %s", e)
+
+      notify_result = run_notify_step(config, requested_strategies)
+
+      generate_queue_step(config)
 
   finished_at = _now_str(config.timezone)
   logger.info("[WORKFLOW] finished at=%s", finished_at)
@@ -1097,6 +1134,7 @@ def build_config(args: argparse.Namespace) -> WorkflowConfig:
     continue_on_notify_error=not args.stop_on_notify_error,
     retry_delay_hours=args.retry_delay_hours,
     retry_max_attempts=args.retry_max_attempts,
+    skip_backtest=args.skip_backtest,
   )
 
 
@@ -1205,6 +1243,14 @@ def main() -> None:
     type=int,
     default=3,
     help="Max retry attempts after initial scheduled run failure. Default: 3",
+  )
+  parser.add_argument(
+    "--skip-backtest",
+    nargs="?",
+    const=True,
+    default=False,
+    type=normalize_bool,
+    help="Skip /api/chan/backtest (and post-backtest notify/queue) step",
   )
 
   args = parser.parse_args()
