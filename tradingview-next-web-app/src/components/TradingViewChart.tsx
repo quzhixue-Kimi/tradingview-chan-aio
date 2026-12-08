@@ -337,11 +337,9 @@ export default function TradingViewChart({
                 void refreshChanOverlay();
               }
             }
-          }
-
-          // Shapes are deliberately limited to the current viewport. Recreate
-          // them from the full cached API result whenever the user pans/zooms.
-          if (!disposed && chanEnabled && chanAnalyzeCache?.key === key && chanOfflineShapeIds.length === 0) {
+          } else if (!disposed && chanEnabled && chanAnalyzeCache?.key === key) {
+            // Shapes are deliberately limited to the current viewport. Recreate
+            // them from the full cached API result whenever the user pans/zooms.
             clearShapes(chart, chanShapeIds);
             try {
               const data = chanAnalyzeCache.data;
@@ -353,6 +351,7 @@ export default function TradingViewChart({
                 data.bsp_list,
                 chart.getVisibleRange?.() ?? null,
               );
+              chanOfflineShapeIds = newIds;
               chanShapeIds.push(...newIds);
               console.info("[Chan Theory] drawn", {
                 bi: data.bi_list.length,
