@@ -55,6 +55,7 @@ use tokio::{
     sync::mpsc,
     time::MissedTickBehavior,
 };
+use tokio_postgres::{types::Type, Client, NoTls};
 use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 use tokio_tungstenite::WebSocketStream;
 
@@ -241,6 +242,7 @@ struct Config {
     twelvedata_key: String,
     http: reqwest::Client,
     gapfill: bool,
+    database_url: String,
 }
 
 /// 单个 symbol 的实时引擎状态。
@@ -450,14 +452,26 @@ struct NextSubscribe {
 // ---------------------------------------------------------------------------
 
 async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
-    let mut bars = match fetch_offline_bars(&config.http, &config.analyze_url, symbol).await {
-        Ok(bars) => bars,
+    // 优先从数据库读取 3m 数据
+    let mut bars = match connect_db(&config.database_url).await {
+        Ok(client) => match fetch_kline_from_db(&client, symbol).await {
+            Ok(bars) => bars,
+            Err(error) => {
+                eprintln!("[warmup] database fetch failed symbol={symbol}: {error:#}");
+                Vec::new()
+            }
+        },
         Err(error) => {
-            eprintln!("[warmup] offline analyze failed symbol={symbol}: {error:#}");
+            eprintln!("[warmup] database connection failed symbol={symbol}: {error:#}");
             Vec::new()
         }
     };
+    
     let last_offline = bars.last().map(|bar| bar.time_ms);
+    println!("[warmup] database loaded symbol={symbol} bars={} last={}", 
+        bars.len(),
+        last_offline.map(|t| et_time_string(t)).unwrap_or_default()
+    );
 
     if config.gapfill && !config.twelvedata_key.is_empty() {
         let now_ms = Utc::now().timestamp_millis();
@@ -468,7 +482,9 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
                     three_minute.retain(|bar| bar.time_ms > last);
                 }
                 three_minute.retain(|bar| bar.time_ms + BAR_MS <= now_ms);
+                let count = three_minute.len();
                 bars.extend(three_minute);
+                println!("[warmup] gapfill added symbol={symbol} bars={count} (after dedup)");
             }
             Err(error) => {
                 eprintln!("[warmup] twelveData gap-fill failed symbol={symbol}: {error:#}");
@@ -480,7 +496,7 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
     bars.dedup_by_key(|bar| bar.time_ms);
 
     println!(
-        "[warmup] symbol={symbol} bars={} last={}",
+        "[warmup] symbol={symbol} total_bars={} last={}",
         bars.len(),
         bars.last().map(|bar| et_time_string(bar.time_ms)).unwrap_or_default()
     );
@@ -553,11 +569,83 @@ async fn fetch_offline_bars(
     Ok(bars)
 }
 
+// ---------------------------------------------------------------------------
+// 从数据库直接读取 3m K 线数据
+// ---------------------------------------------------------------------------
+
+/// 从 kline 表读取指定 symbol 的 3m 数据。
+async fn fetch_kline_from_db(client: &Client, symbol: &str) -> anyhow::Result<Vec<Bar>> {
+    println!("[warmup] fetching 3m kline from database for symbol={symbol}");
+    
+    const SQL: &str = r#"
+        SELECT "time", 
+               open::double precision, 
+               high::double precision, 
+               low::double precision, 
+               close::double precision, 
+               volume
+        FROM kline
+        WHERE code = $1 AND level = '3m'
+        ORDER BY "time" ASC
+    "#;
+    
+    let rows = client
+        .query_typed(SQL, &[(&symbol, Type::TEXT)])
+        .await
+        .with_context(|| format!("failed to query kline for {symbol}"))?;
+    
+    let count = rows.len();
+    println!("[warmup] fetched {count} bars from database for symbol={symbol}");
+    
+    let mut bars = Vec::with_capacity(count);
+    for row in rows {
+        let time: NaiveDateTime = row.get("time");
+        let time_ms = time
+            .and_utc()
+            .timestamp_millis();
+        
+        let open: f64 = row.get(1);
+        let high: f64 = row.get(2);
+        let low: f64 = row.get(3);
+        let close: f64 = row.get(4);
+        let volume: i64 = row.get(5);
+        
+        bars.push(Bar {
+            time_ms,
+            open,
+            high,
+            low,
+            close,
+            volume: volume as f64,
+        });
+    }
+    
+    Ok(bars)
+}
+
+async fn connect_db(database_url: &str) -> anyhow::Result<Client> {
+    let config = database_url.parse::<tokio_postgres::Config>()?;
+    let (client, connection) = config
+        .connect(tokio_postgres::NoTls)
+        .await
+        .context("failed to connect to PostgreSQL")?;
+    
+    // Spawn the connection in background
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            eprintln!("postgres connection error: {err}");
+        }
+    });
+    
+    Ok(client)
+}
+
 async fn fetch_rest_1m(
     http: &reqwest::Client,
     api_key: &str,
     symbol: &str,
 ) -> anyhow::Result<Vec<Bar>> {
+    println!("[twelvedata] fetching 1m data for symbol={symbol}");
     let response = http
         .get(format!("{TWELVEDATA_REST}/time_series"))
         .query(&[
@@ -577,6 +665,7 @@ async fn fetch_rest_1m(
         .text()
         .await
         .context("failed to read twelveData response body")?;
+    println!("[twelvedata] 1m fetch status={status} symbol={symbol} len={}", text.len());
     anyhow::ensure!(status.is_success(), "twelveData HTTP {status}: {text}");
 
     let payload: Value = serde_json::from_str(&text).context("invalid twelveData JSON")?;
@@ -589,6 +678,7 @@ async fn fetch_rest_1m(
         .get("values")
         .and_then(Value::as_array)
         .context("twelveData response missing values")?;
+    println!("[twelvedata] 1m rows={}", rows.len());
 
     let mut bars = Vec::with_capacity(rows.len());
     for row in rows {
@@ -616,6 +706,7 @@ async fn fetch_rest_1m(
         });
     }
     bars.sort_by_key(|bar| bar.time_ms);
+    println!("[twelvedata] 1m bars={}", bars.len());
     Ok(bars)
 }
 
@@ -1116,7 +1207,7 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({ "action": "subscribe", "params": { "symbols": [symbol] } }).to_string();
+    let payload = json!({"type":"subscribe","symbol":symbol,"interval":"1min"}).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] subscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1129,7 +1220,7 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({ "action": "unsubscribe", "params": { "symbols": [symbol] } }).to_string();
+    let payload = json!({"type":"unsubscribe","symbol":symbol}).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] unsubscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1166,19 +1257,18 @@ fn handle_twelvedata_text(
             });
         }
         Some("subscribe-status") => {
-            let fails = payload.get("fails").filter(|value| !value.is_null());
-            let success = payload.get("success").filter(|value| !value.is_null());
-            if let Some(fails) = fails {
-                eprintln!("[twelvedata] subscription failed: {fails}");
+            // TwelveData WebSocket API 的 subscribe-status 响应格式：
+            // - 成功: {"event":"subscribe-status","status":"ok","success":null,"fails":null}
+            // - 失败: {"event":"subscribe-status","status":"error","messages":[...]}
+            let status = payload.get("status").and_then(Value::as_str);
+            if let Some("error") = status {
+                let messages = payload.get("messages").and_then(Value::as_array);
+                eprintln!("[twelvedata] subscription failed: {messages:?}");
                 next_subscribe.state = NextSubscribeState::Failed;
-            } else if let Some(success) = success {
-                println!("[twelvedata] subscription success: {success}");
-                // 从成功列表中提取第一个 symbol 作为当前订阅
-                if let Some(arr) = success.as_array() {
-                    if let Some(first) = arr.first().and_then(|v| v.as_str()) {
-                        *current_subscribed = Some(first.to_string());
-                    }
-                }
+            } else if let Some("ok") = status {
+                println!("[twelvedata] subscription success: status=ok");
+                // status=ok 表示订阅成功，设置 current_subscribed
+                *current_subscribed = next_subscribe.pending.first().cloned();
                 next_subscribe.state = NextSubscribeState::Success;
             } else {
                 eprintln!("[twelvedata] subscribe-status unknown: {text}");
@@ -1206,6 +1296,8 @@ async fn main() -> anyhow::Result<()> {
     let gapfill = env::var("REALTIME_GAPFILL")
         .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
+    let database_url = env::var("DATABASE_URL")
+        .context("DATABASE_URL is required for fetching 3m kline from database")?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -1215,6 +1307,7 @@ async fn main() -> anyhow::Result<()> {
         twelvedata_key,
         http,
         gapfill,
+        database_url,
     });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();

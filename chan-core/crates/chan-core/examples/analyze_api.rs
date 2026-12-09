@@ -11,7 +11,7 @@ use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path, sync::Arc};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{types::{ToSql, Type}, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const PORT: u16 = 8002;
@@ -433,13 +433,19 @@ async fn fetch_yahoo_klines(
 }
 
 async fn latest_kline_time(client: &Client, code: &str, level: &str) -> Result<Option<NaiveDateTime>> {
-    let row = client
-        .query_opt(
+    let rows = client
+        .query_typed(
             "SELECT MAX(\"time\") FROM kline WHERE code = $1 AND level = $2",
-            &[&code, &level],
+            &[
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&level as &(dyn ToSql + Sync), Type::TEXT),
+            ],
         )
         .await?;
-    Ok(row.and_then(|r| r.get::<_, Option<NaiveDateTime>>(0)))
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.get::<_, Option<NaiveDateTime>>(0)))
 }
 
 async fn upsert_klines(client: &Client, code: &str, level: &str, rows: &[KlineUpsert]) -> Result<u64> {
@@ -492,26 +498,35 @@ async fn upsert_klines(client: &Client, code: &str, level: &str, rows: &[KlineUp
         ON CONFLICT (code, level, "time") DO UPDATE SET
             open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
             close = EXCLUDED.close, volume = EXCLUDED.volume, updated_at = now()
+        RETURNING 1
         "#;
 
-    let affected = client
-        .execute(
+    let times_s = times.as_slice();
+    let opens_s = opens.as_slice();
+    let highs_s = highs.as_slice();
+    let lows_s = lows.as_slice();
+    let closes_s = closes.as_slice();
+    let volumes_s = volumes.as_slice();
+    // query_typed 使用匿名语句，避免连接池(PgBouncer 事务模式)下的 prepared statement 冲突；
+    // RETURNING 1 让返回行数等于受影响行数。
+    let affected_rows = client
+        .query_typed(
             SQL,
             &[
-                &code,
-                &level,
-                &times.as_slice(),
-                &opens.as_slice(),
-                &highs.as_slice(),
-                &lows.as_slice(),
-                &closes.as_slice(),
-                &volumes.as_slice(),
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&level as &(dyn ToSql + Sync), Type::TEXT),
+                (&times_s as &(dyn ToSql + Sync), Type::TIMESTAMP_ARRAY),
+                (&opens_s as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY),
+                (&highs_s as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY),
+                (&lows_s as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY),
+                (&closes_s as &(dyn ToSql + Sync), Type::FLOAT8_ARRAY),
+                (&volumes_s as &(dyn ToSql + Sync), Type::INT8_ARRAY),
             ],
         )
         .await
         .with_context(|| format!("failed upserting klines for code={code} level={level}"))?;
 
-    Ok(affected)
+    Ok(affected_rows.len() as u64)
 }
 
 async fn update_yahoo_level(
@@ -731,9 +746,12 @@ async fn update_yahoo_level_3m(http: &HttpClient, client: &Client, code: &str) -
             .expect("midnight is valid")
             + chrono::Duration::minutes(now_minutes - now_minutes.rem_euclid(3));
         client
-            .execute(
+            .query_typed(
                 "DELETE FROM kline WHERE code = $1 AND level = '3m' AND \"time\" = $2",
-                &[&code, &current_bucket],
+                &[
+                    (&code as &(dyn ToSql + Sync), Type::TEXT),
+                    (&current_bucket as &(dyn ToSql + Sync), Type::TIMESTAMP),
+                ],
             )
             .await?;
     }
@@ -747,12 +765,14 @@ async fn update_yahoo_level_3m(http: &HttpClient, client: &Client, code: &str) -
 }
 
 async fn read_1h_rows(client: &Client, code: &str) -> Result<Vec<KlineUpsert>> {
-    let rows = client.query(
-        r#"SELECT "time", open::double precision, high::double precision,
-                  low::double precision, close::double precision, volume
-           FROM kline WHERE code = $1 AND level = '1h' ORDER BY "time" ASC"#,
-        &[&code],
-    ).await?;
+    let rows = client
+        .query_typed(
+            r#"SELECT "time", open::double precision, high::double precision,
+                      low::double precision, close::double precision, volume
+               FROM kline WHERE code = $1 AND level = '1h' ORDER BY "time" ASC"#,
+            &[(&code as &(dyn ToSql + Sync), Type::TEXT)],
+        )
+        .await?;
     rows.into_iter().map(|row| Ok(KlineUpsert {
         time: row.get(0),
         open: row.get(1),
@@ -760,7 +780,8 @@ async fn read_1h_rows(client: &Client, code: &str) -> Result<Vec<KlineUpsert>> {
         low: row.get(3),
         close: row.get(4),
         volume: row.get(5),
-    })).collect()
+    }))
+    .collect()
 }
 
 fn aggregate_us_bars(hourly: &[KlineUpsert], target: &str) -> Result<Vec<KlineUpsert>> {
@@ -809,9 +830,13 @@ async fn reaggregate_level(client: &Client, code: &str, level: &str) -> Result<(
         None
     };
     if let Some(from) = recompute_from {
-        client.execute(
+        client.query_typed(
             "DELETE FROM kline WHERE code = $1 AND level = $2 AND \"time\" >= $3",
-            &[&code, &level, &from],
+            &[
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&level as &(dyn ToSql + Sync), Type::TEXT),
+                (&from as &(dyn ToSql + Sync), Type::TIMESTAMP),
+            ],
         ).await?;
     }
     let mut aggregates = aggregate_us_bars(&hourly, level)?;
@@ -839,12 +864,15 @@ async fn refresh_requested_level(
                 eprintln!("[UPDATE] 3m refresh failed for {code}: {error:#}");
             }
             let exists = client
-                .query_opt(
+                .query_typed(
                     "SELECT 1 FROM kline WHERE code = $1 AND level = $2 LIMIT 1",
-                    &[&code, &level],
+                    &[
+                        (&code as &(dyn ToSql + Sync), Type::TEXT),
+                        (&level as &(dyn ToSql + Sync), Type::TEXT),
+                    ],
                 )
                 .await?;
-            anyhow::ensure!(exists.is_some(), "no offline 3m kline data found for {code}");
+            anyhow::ensure!(!exists.is_empty(), "no offline 3m kline data found for {code}");
         }
         "15m" | "30m" | "1h" | "1d" => {
             update_yahoo_level(http, client, code, level)
@@ -867,28 +895,32 @@ async fn refresh_requested_level(
 }
 
 async fn connect_db(database_url: &str) -> Result<Client> {
-    if should_use_tls(database_url) {
+    let config = database_url.parse::<tokio_postgres::Config>()?;
+    let client = if should_use_tls(database_url) {
         let tls = build_rustls_connector();
-        let (client, connection) = tokio_postgres::connect(database_url, tls)
+        let (client, connection) = config
+            .connect(tls)
             .await
-            .context("failed to connect to PostgreSQL with TLS")?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                eprintln!("postgres TLS connection error: {err}");
-            }
-        });
-        Ok(client)
-    } else {
-        let (client, connection) = tokio_postgres::connect(database_url, NoTls)
-            .await
-            .context("failed to connect to PostgreSQL without TLS")?;
+            .context("failed to connect to PostgreSQL")?;
         tokio::spawn(async move {
             if let Err(err) = connection.await {
                 eprintln!("postgres connection error: {err}");
             }
         });
-        Ok(client)
-    }
+        client
+    } else {
+        let (client, connection) = config
+            .connect(tokio_postgres::NoTls)
+            .await
+            .context("failed to connect to PostgreSQL")?;
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                eprintln!("postgres connection error: {err}");
+            }
+        });
+        client
+    };
+    Ok(client)
 }
 
 async fn get_db_client(state: &AppState) -> Result<Arc<Client>> {
@@ -927,10 +959,20 @@ async fn get_cached(
         LIMIT 1
     "#;
 
-    match client
-        .query_opt(SQL, &[&code, &level, &endpoint, &today])
+    let result = client
+        .query_typed(
+            SQL,
+            &[
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&level as &(dyn ToSql + Sync), Type::TEXT),
+                (&endpoint as &(dyn ToSql + Sync), Type::TEXT),
+                (&today as &(dyn ToSql + Sync), Type::DATE),
+            ],
+        )
         .await
-    {
+        .map(|rows| rows.into_iter().next());
+
+    match result {
         Ok(Some(row)) => {
             let raw_json: String = row.get(0);
             match serde_json::from_str::<Value>(&raw_json) {
@@ -958,7 +1000,16 @@ async fn delete_old_cache_for_code(client: &Client, code: &str, today: NaiveDate
         WHERE code = $1 AND today < $2
     "#;
 
-    if let Err(err) = client.execute(SQL, &[&code, &today]).await {
+    if let Err(err) = client
+        .query_typed(
+            SQL,
+            &[
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&today as &(dyn ToSql + Sync), Type::DATE),
+            ],
+        )
+        .await
+    {
         eprintln!(
             "Cache cleanup error (code={code}, today={today}): {}",
             format_pg_error(&err)
@@ -991,7 +1042,16 @@ async fn set_cached(
 
     println!("INSERT cache: code={code} level={level} endpoint={endpoint} today={today}");
     if let Err(err) = client
-        .execute(SQL, &[&code, &level, &endpoint, &today, &content_str])
+        .query_typed(
+            SQL,
+            &[
+                (&code as &(dyn ToSql + Sync), Type::TEXT),
+                (&level as &(dyn ToSql + Sync), Type::TEXT),
+                (&endpoint as &(dyn ToSql + Sync), Type::TEXT),
+                (&today as &(dyn ToSql + Sync), Type::DATE),
+                (&content_str as &(dyn ToSql + Sync), Type::TEXT),
+            ],
+        )
         .await
     {
         eprintln!(
@@ -1020,7 +1080,13 @@ async fn query_kline_rows(
     "#;
 
     let rows = client
-        .query(SQL, &[&symbol, &db_level])
+        .query_typed(
+            SQL,
+            &[
+                (&symbol as &(dyn ToSql + Sync), Type::TEXT),
+                (&db_level as &(dyn ToSql + Sync), Type::TEXT),
+            ],
+        )
         .await
         .with_context(|| format!("failed to query kline for code={symbol}, level={db_level}"))?;
 
@@ -1120,7 +1186,7 @@ fn run_chan_analyze(
     };
     let zs = export_zs(&ctx.core.bzs);
 
-    let mut raw_bsps = engine.get_bsp_list();
+    let raw_bsps = engine.get_bsp_list();
     let seg_bsp_offset = raw_bsps.len();
     // raw_bsps.extend(engine.get_seg_bsp_list());
     let bsps: Vec<_> = raw_bsps
