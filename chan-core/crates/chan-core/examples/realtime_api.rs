@@ -37,8 +37,7 @@ use chan_core::{
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::America::New_York;
-use futures_util::{SinkExt, StreamExt, futures::FutureExt};
-use tokio::time::MissedTickBehavior;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -892,25 +891,37 @@ async fn stream(
     ws.on_upgrade(move |socket| handle_browser(socket, state, query))
 }
 
-async fn handle_browser(mut socket: WebSocket, state: AppState, query: SubscribeQuery) {
+async fn handle_browser(socket: WebSocket, state: AppState, query: SubscribeQuery) {
+    use tokio::time::{self, Instant};
+
+    // 每 25 秒发送一次 WebSocket Ping；60 秒未收到 Pong 则断开连接。
+    const HEARTBEAT_INTERVAL_SECS: u64 = 25;
+    const HEARTBEAT_TIMEOUT_SECS: u64 = 60;
+
     let symbol = normalize_symbol(&query.symbol);
+
     if symbol.is_empty() {
-        let _ = socket
+        let (mut sender, _) = socket.split();
+        let _ = sender
             .send(Message::Text(error_payload("symbol is required").into()))
             .await;
         return;
     }
+
     if !is_realtime_resolution(&query.resolution) {
-        let _ = socket
+        let (mut sender, _) = socket.split();
+        let _ = sender
             .send(Message::Text(
                 error_payload("only 3m resolution is supported by the realtime API").into(),
             ))
             .await;
         return;
     }
+
     let resolution = "3";
     let id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
     let (sink, mut updates) = mpsc::unbounded_channel::<String>();
+
     if state
         .cmd_tx
         .send(Cmd::Subscribe {
@@ -920,60 +931,115 @@ async fn handle_browser(mut socket: WebSocket, state: AppState, query: Subscribe
         })
         .is_err()
     {
+        eprintln!(
+            "[realtime] subscribe command failed id={id} symbol={symbol}"
+        );
         return;
     }
 
-    println!("[realtime] browser connected id={id} symbol={symbol} resolution={resolution}");
+    println!(
+        "[realtime] browser connected id={id} symbol={symbol} resolution={resolution}"
+    );
 
-    // 每 25 秒发送一次 Ping
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+    // 将 WebSocket 拆分为独立的发送端和接收端，避免 select! 中同时借用 socket。
+    let (mut sender, mut receiver) = socket.split();
+
+    let mut heartbeat = time::interval_at(
+        Instant::now() + Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
+        Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
+    );
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut last_pong = tokio::time::Instant::now();
+
+    let mut last_pong = Instant::now();
 
     loop {
         tokio::select! {
-            _ = heartbeat.tick() => {
-                // 超过 60 秒没有收到 Pong，断开连接
-                if last_pong.elapsed() > Duration::from_secs(60) {
-                    eprintln!("[realtime] heartbeat timeout id={id} symbol={symbol}");
-                    break;
-                }
-
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    eprintln!("[realtime] ping failed id={id} symbol={symbol}");
-                    break;
+            // 接收行情更新并推送给浏览器。
+            update = updates.recv() => {
+                match update {
+                    Some(text) => {
+                        if let Err(error) = sender.send(Message::Text(text.into())).await {
+                            eprintln!(
+                                "[realtime] send update failed id={id} symbol={symbol} error={error}"
+                            );
+                            break;
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "[realtime] update channel closed id={id} symbol={symbol}"
+                        );
+                        break;
+                    }
                 }
             }
 
-            update = updates.recv() => match update {
-                Some(text) => {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+            // 接收浏览器发来的 WebSocket 控制帧和其他消息。
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(frame) = frame {
+                            println!(
+                                "[realtime] browser close frame id={id} symbol={symbol} code={} reason={}",
+                                frame.code,
+                                frame.reason
+                            );
+                        } else {
+                            println!(
+                                "[realtime] browser sent close id={id} symbol={symbol}"
+                            );
+                        }
+                        break;
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if let Err(error) = sender.send(Message::Pong(payload)).await {
+                            eprintln!(
+                                "[realtime] pong response failed id={id} symbol={symbol} error={error}"
+                            );
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_pong = Instant::now();
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        eprintln!(
+                            "[realtime] websocket receive error id={id} symbol={symbol} error={error}"
+                        );
+                        break;
+                    }
+                    None => {
+                        println!(
+                            "[realtime] websocket stream ended id={id} symbol={symbol}"
+                        );
                         break;
                     }
                 }
-                None => break,
-            },
+            }
 
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Pong(_))) => {
-                    last_pong = tokio::time::Instant::now();
-                }
-
-                Some(Ok(Message::Ping(data))) => {
-                    if socket.send(Message::Pong(data)).await.is_err() {
-                        break;
-                    }
-                }
-
-                Some(Ok(Message::Close(_))) | None => break,
-
-                Some(Err(error)) => {
-                    eprintln!("[realtime] websocket error id={id}: {error}");
+            // 定时发送 Ping，并检查最近一次 Pong 是否超时。
+            _ = heartbeat.tick() => {
+                let elapsed = last_pong.elapsed();
+                if elapsed > Duration::from_secs(HEARTBEAT_TIMEOUT_SECS) {
+                    eprintln!(
+                        "[realtime] heartbeat timeout id={id} symbol={symbol} last_pong_ago={}s",
+                        elapsed.as_secs()
+                    );
                     break;
                 }
 
-                Some(Ok(_)) => {}
-            },
+                if let Err(error) = sender.send(Message::Ping(Vec::new().into())).await {
+                    eprintln!(
+                        "[realtime] ping send failed id={id} symbol={symbol} error={error}"
+                    );
+                    break;
+                }
+
+                println!(
+                    "[realtime] heartbeat ping sent id={id} symbol={symbol}"
+                );
+            }
         }
     }
 
