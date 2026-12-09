@@ -37,7 +37,8 @@ use chan_core::{
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::America::New_York;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, futures::FutureExt};
+use tokio::time::MissedTickBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -924,8 +925,26 @@ async fn handle_browser(mut socket: WebSocket, state: AppState, query: Subscribe
 
     println!("[realtime] browser connected id={id} symbol={symbol} resolution={resolution}");
 
+    // 每 25 秒发送一次 Ping
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_pong = tokio::time::Instant::now();
+
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                // 超过 60 秒没有收到 Pong，断开连接
+                if last_pong.elapsed() > Duration::from_secs(60) {
+                    eprintln!("[realtime] heartbeat timeout id={id} symbol={symbol}");
+                    break;
+                }
+
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    eprintln!("[realtime] ping failed id={id} symbol={symbol}");
+                    break;
+                }
+            }
+
             update = updates.recv() => match update {
                 Some(text) => {
                     if socket.send(Message::Text(text.into())).await.is_err() {
@@ -934,9 +953,25 @@ async fn handle_browser(mut socket: WebSocket, state: AppState, query: Subscribe
                 }
                 None => break,
             },
+
             incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Pong(_))) => {
+                    last_pong = tokio::time::Instant::now();
+                }
+
+                Some(Ok(Message::Ping(data))) => {
+                    if socket.send(Message::Pong(data)).await.is_err() {
+                        break;
+                    }
+                }
+
                 Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => break,
+
+                Some(Err(error)) => {
+                    eprintln!("[realtime] websocket error id={id}: {error}");
+                    break;
+                }
+
                 Some(Ok(_)) => {}
             },
         }
@@ -1010,9 +1045,8 @@ async fn actor_main(
                         if let Some(symbol) = subscriber_symbol.remove(&id) {
                             if let Some(state) = symbols.get_mut(&symbol) {
                                 state.subscribers.remove(&id);
-                                if state.subscribers.is_empty() {
-                                    let _ = sub_tx.send(SubCmd::Remove(symbol.clone()));
-                                }
+                                // 不再自动取消 TwelveData 订阅，保持 WS 连接持续接收 tick
+                                // 移除自动 unsubscribe，避免浏览器重连时重新 warmup
                                 println!(
                                     "[realtime] subscriber removed id={id} symbol={symbol} subscribers={}",
                                     state.subscribers.len()
