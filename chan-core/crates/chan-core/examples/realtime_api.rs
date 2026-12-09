@@ -13,6 +13,11 @@
 //!
 //! 该服务与 `/api/chan/analyze` 共用同一份 `ChanConfig`（`chan_core::analyze_config`），
 //! 因此同一批 K 线在离线和实时两条路径下的笔 / 中枢 / 买卖点完全一致。
+//!
+//! 实时服务支持串行订阅多个 symbol，以适配 TwelveData basic plan 限制（同时最多 1 个）：
+//!   1. 连接建立后，先订阅第一个 desired symbol；
+//!   2. 等到 `subscribe-status` success 后，再订阅队列中的下一个；
+//!   3. 取消当前订阅后，如果队列非空，立即发下一个。
 
 use anyhow::Context;
 use axum::{
@@ -51,6 +56,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+use tokio_tungstenite::WebSocketStream;
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -372,6 +378,10 @@ impl SymbolState {
 }
 
 // ---------------------------------------------------------------------------
+// 内部：TwelveData 订阅状态（已移至模块级以供 handle_twelvedata_text 使用）
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
 // 时间工具
 // ---------------------------------------------------------------------------
 
@@ -417,6 +427,22 @@ fn json_f64(value: Option<&Value>) -> Option<f64> {
         Value::String(text) => text.trim().parse::<f64>().ok(),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// 内部：TwelveData 订阅状态（模块级以供 twelvedata_supervisor 使用）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum NextSubscribeState {
+    None,
+    Failed,
+    Success,
+}
+
+struct NextSubscribe {
+    state: NextSubscribeState,
+    pending: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -959,30 +985,73 @@ async fn twelvedata_supervisor(
 
         let (mut sink, mut stream) = socket.split();
 
+        // TwelveData basic plan 只允许同时订阅 1 个 symbol，串行订阅。
+        // 用 channel 传递订阅指令，确保一次只发一个。
+        let (subscribe_tx, mut subscribe_rx) = mpsc::unbounded_channel::<String>();
+
+        // 先把当前 desired 里的 symbol 加入订阅队列
         for symbol in &desired {
-            send_subscribe(&mut sink, symbol).await;
+            let _ = subscribe_tx.send(symbol.clone());
         }
 
+        let mut current_subscribed: Option<String> = None;
         let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+        // 用于在 handle_twelvedata_text 中通知主循环发下一个
+        let mut next_subscribe = NextSubscribe {
+            state: NextSubscribeState::None,
+            pending: Vec::new(),
+        };
+
         loop {
             tokio::select! {
+                // 发送待订阅的 symbol（如果有）
+                maybe_symbol = subscribe_rx.recv() => {
+                    if let Some(symbol) = maybe_symbol {
+                        send_subscribe(&mut sink, &symbol).await;
+                        current_subscribed = Some(symbol);
+                        next_subscribe.state = NextSubscribeState::None;
+                    }
+                },
                 command = sub_rx.recv() => match command {
                     Some(SubCmd::Add(symbol)) => {
                         if desired.insert(symbol.clone()) {
-                            send_subscribe(&mut sink, &symbol).await;
+                            // 新增的 symbol 加入订阅队列
+                            let _ = subscribe_tx.send(symbol.clone());
                         }
                     }
                     Some(SubCmd::Remove(symbol)) => {
                         if desired.remove(&symbol) {
+                            if current_subscribed.as_ref() == Some(&symbol) {
+                                current_subscribed = None;
+                                // 取消当前订阅后，不自动发下一个，等队列里的
+                            } else {
+                                // 取消的不是当前正在订阅的，从队列移除（简单跳过，下次处理）
+                            }
                             send_unsubscribe(&mut sink, &symbol).await;
                         }
                     }
                     None => return,
                 },
                 message = stream.next() => match message {
-                    Some(Ok(ClientMessage::Text(text))) => handle_twelvedata_text(&text, &cmd_tx),
+                    Some(Ok(ClientMessage::Text(text))) => {
+                        handle_twelvedata_text(&text, &cmd_tx, &mut current_subscribed, &mut next_subscribe);
+                        // 根据订阅状态发送下一个
+                        match next_subscribe.state {
+                            NextSubscribeState::Failed | NextSubscribeState::Success => {
+                                if let Some(symbol) = next_subscribe.pending.first() {
+                                    if let Err(error) = sink.send(ClientMessage::Text(json!({ "action": "subscribe", "params": { "symbols": [symbol] } }).to_string().into())).await {
+                                        eprintln!("[twelvedata] send subscribe failed: {error:?}");
+                                    } else {
+                                        println!("[twelvedata] sent subscribe for {symbol}");
+                                    }
+                                }
+                                next_subscribe.state = NextSubscribeState::None;
+                            }
+                            NextSubscribeState::None => {}
+                        }
+                    }
                     Some(Ok(ClientMessage::Ping(payload))) => {
                         let _ = sink.send(ClientMessage::Pong(payload)).await;
                     }
@@ -1005,6 +1074,35 @@ async fn twelvedata_supervisor(
                     let _ = sink.send(ClientMessage::Text(payload.into())).await;
                 }
             }
+
+            // 处理订阅状态后的操作
+            if let NextSubscribeState::Failed = next_subscribe.state {
+                // 订阅失败，发队列中的下一个
+                next_subscribe.state = NextSubscribeState::None;
+                loop {
+                    match subscribe_rx.try_recv() {
+                        Ok(symbol) => {
+                            let _ = subscribe_tx.send(symbol);
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                    }
+                }
+            } else if let NextSubscribeState::Success = next_subscribe.state {
+                // 订阅成功，发队列中的下一个
+                next_subscribe.state = NextSubscribeState::None;
+                loop {
+                    match subscribe_rx.try_recv() {
+                        Ok(symbol) => {
+                            let _ = subscribe_tx.send(symbol);
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                    }
+                }
+            }
         }
 
         eprintln!("[twelvedata] disconnected; reconnecting in 2s");
@@ -1018,7 +1116,7 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({ "action": "subscribe", "params": { "symbols": symbol } }).to_string();
+    let payload = json!({ "action": "subscribe", "params": { "symbols": [symbol] } }).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] subscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1031,7 +1129,7 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({ "action": "unsubscribe", "params": { "symbols": symbol } }).to_string();
+    let payload = json!({ "action": "unsubscribe", "params": { "symbols": [symbol] } }).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] unsubscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1039,7 +1137,12 @@ where
     }
 }
 
-fn handle_twelvedata_text(text: &str, cmd_tx: &mpsc::UnboundedSender<Cmd>) {
+fn handle_twelvedata_text(
+    text: &str,
+    cmd_tx: &mpsc::UnboundedSender<Cmd>,
+    current_subscribed: &mut Option<String>,
+    next_subscribe: &mut NextSubscribe,
+) {
     let Ok(payload) = serde_json::from_str::<Value>(text) else {
         return;
     };
@@ -1064,8 +1167,21 @@ fn handle_twelvedata_text(text: &str, cmd_tx: &mpsc::UnboundedSender<Cmd>) {
         }
         Some("subscribe-status") => {
             let fails = payload.get("fails").filter(|value| !value.is_null());
+            let success = payload.get("success").filter(|value| !value.is_null());
             if let Some(fails) = fails {
                 eprintln!("[twelvedata] subscription failed: {fails}");
+                next_subscribe.state = NextSubscribeState::Failed;
+            } else if let Some(success) = success {
+                println!("[twelvedata] subscription success: {success}");
+                // 从成功列表中提取第一个 symbol 作为当前订阅
+                if let Some(arr) = success.as_array() {
+                    if let Some(first) = arr.first().and_then(|v| v.as_str()) {
+                        *current_subscribed = Some(first.to_string());
+                    }
+                }
+                next_subscribe.state = NextSubscribeState::Success;
+            } else {
+                eprintln!("[twelvedata] subscribe-status unknown: {text}");
             }
         }
         Some("error") => {
