@@ -3,9 +3,13 @@
 //!
 //! 重构后的配置系统，提供完全层次化的配置管理功能
 
+pub mod presets;
 pub mod serde;
 pub mod types;
 pub mod validation;
+
+/// 共享分析配置预设（离线分析 / 实时 API 共用）
+pub use presets::analyze_config;
 
 // 重导出主要类型和接口
 /// 核心配置类型

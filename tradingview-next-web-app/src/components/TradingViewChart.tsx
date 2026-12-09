@@ -20,7 +20,12 @@ import {
   fetchChanAnalyze,
   fetchPivotSr,
   isChanSupportedResolution,
+  type ChanAnalyzeResult,
 } from "@/lib/chan-api";
+import {
+  subscribeChanRealtime,
+  type RealtimeChanResult,
+} from "@/lib/chan-realtime";
 import {
   clearShapes,
   drawChanTheory,
@@ -154,6 +159,8 @@ export default function TradingViewChart({
     // Per-overlay state: shape IDs and whether the study is currently active.
     const chanShapeIds: ShapeId[] = [];
     let chanEnabled = false;
+    // Cleanup function for the realtime Chan WebSocket, if connected.
+    let chanRealtimeCleanup: (() => void) | null = null;
 
     const pivotShapeIds: ShapeId[] = [];
     let pivotEnabled = false;
@@ -282,13 +289,62 @@ export default function TradingViewChart({
         let chanRefreshQueued = false;
         let chanAnalyzeCache: {
           key: string;
-          data: Awaited<ReturnType<typeof fetchChanAnalyze>>;
+          data: ChanAnalyzeResult;
         } | null = null;
-        let chanOfflineShapeIds: ShapeId[] = [];
-        // Viewport the current offline shapes were clipped for. The study poller
+        // Viewport the current shapes were clipped for. The study poller
         // runs every STUDY_POLL_MS; without this guard the whole overlay would
         // be cleared and rebuilt on every tick even when nothing moved.
         let chanDrawnRange: { from: number; to: number } | null = null;
+        // Bumped whenever the effective data changes (realtime snapshot in/out),
+        // so the poller can redraw even when the viewport is unchanged.
+        let chanDataRevision = 0;
+        let chanDrawnRevision = 0;
+
+        // ----------------------------------------------------------------
+        // Realtime snapshot (3m only)
+        // ----------------------------------------------------------------
+        let chanRealtimeResult: RealtimeChanResult | null = null;
+        let chanRealtimeKey: string | null = null;
+
+        function stopChanRealtime(): void {
+          chanRealtimeCleanup?.();
+          chanRealtimeCleanup = null;
+          chanRealtimeKey = null;
+          chanRealtimeResult = null;
+          chanDataRevision += 1;
+        }
+
+        function ensureChanRealtime(ticker: string, res: string): void {
+          // The realtime backend currently only serves 3m.
+          if (res !== "3") {
+            stopChanRealtime();
+            return;
+          }
+
+          const key = `${ticker}:${res}`;
+          if (chanRealtimeKey === key) return;
+
+          stopChanRealtime();
+          chanRealtimeKey = key;
+          chanRealtimeCleanup = subscribeChanRealtime(
+            ticker,
+            res,
+            (result) => {
+              if (disposed || chanRealtimeKey !== key) return;
+              chanRealtimeResult = result;
+              // Force the poller to redraw with the fresh snapshot.
+              chanDataRevision += 1;
+              chanDrawnRange = null;
+            },
+            (message) => {
+              console.warn("[Chan Theory] realtime error:", message);
+            },
+          );
+        }
+
+        function currentChanData(): ChanAnalyzeResult | RealtimeChanResult | null {
+          return chanRealtimeResult ?? chanAnalyzeCache?.data ?? null;
+        }
 
         async function refreshChanOverlay(): Promise<void> {
           if (chanRefreshInProgress) {
@@ -300,22 +356,25 @@ export default function TradingViewChart({
           if (!enabled) {
             if (chanEnabled) {
               clearShapes(chart, chanShapeIds);
-              chanOfflineShapeIds = [];
+              stopChanRealtime();
               chanDrawnRange = null;
               chanEnabled = false;
             }
             return;
           }
 
-          // Redraw from cached analysis on viewport changes; only fetch again
-          // when the symbol or resolution changes.
           const res = currentResolution();
-          const key = `${currentTicker()}:${res}`;
+          const ticker = currentTicker();
+          const key = `${ticker}:${res}`;
           const cacheChanged = chanAnalyzeCache?.key !== key;
           const needsRedraw = !chanEnabled || cacheChanged;
           const visibleRange = chart.getVisibleRange?.() ?? null;
 
-          if (!needsRedraw && isSameChartRange(visibleRange, chanDrawnRange)) {
+          if (
+            !needsRedraw &&
+            chanDrawnRevision === chanDataRevision &&
+            isSameChartRange(visibleRange, chanDrawnRange)
+          ) {
             // Cached shapes already match this viewport; skip the rebuild.
             return;
           }
@@ -324,7 +383,7 @@ export default function TradingViewChart({
           try {
             if (needsRedraw) {
               clearShapes(chart, chanShapeIds);
-              chanOfflineShapeIds = [];
+              stopChanRealtime();
               chanDrawnRange = null;
               chanEnabled = true;
 
@@ -335,53 +394,48 @@ export default function TradingViewChart({
                 return;
               }
 
-              let data =
-                chanAnalyzeCache?.key === key ? chanAnalyzeCache.data : null;
-              if (!data) {
-                data = await fetchChanAnalyze(currentTicker(), res);
+              if (chanAnalyzeCache?.key !== key) {
+                const data = await fetchChanAnalyze(ticker, res);
+                if (disposed) return;
                 chanAnalyzeCache = { key, data };
               }
-              if (disposed) return;
 
-              // Always draw the complete offline analysis as the historical
-              // baseline. The realtime session only adds/replaces its tail.
-              const offlineIds = await drawChanTheory(
-                chart,
-                data.raw_kline_list,
-                data.bi_list,
-                data.zs_list,
-                data.bsp_list,
-                visibleRange,
-              );
-              if (disposed) return;
-              chanOfflineShapeIds = offlineIds;
-              chanShapeIds.push(...offlineIds);
-              chanDrawnRange = visibleRange;
-            } else if (chanAnalyzeCache) {
-              // Shapes are deliberately limited to the current viewport. Recreate
-              // them from the full cached API result whenever the user pans/zooms.
-              clearShapes(chart, chanShapeIds);
-              const data = chanAnalyzeCache.data;
-              const newIds = await drawChanTheory(
-                chart,
-                data.raw_kline_list,
-                data.bi_list,
-                data.zs_list,
-                data.bsp_list,
-                visibleRange,
-              );
-              if (disposed) return;
-              chanOfflineShapeIds = newIds;
-              chanShapeIds.push(...newIds);
-              chanDrawnRange = visibleRange;
-              console.info("[Chan Theory] drawn", {
-                bi: data.bi_list.length,
-                zs: data.zs_list.length,
-                bsp: data.bsp_list.length,
-                shapes: newIds.length,
-                visibleRange,
-              });
+              // Always fetch the complete offline analysis first, then open
+              // the realtime session. Offline history is drawn immediately;
+              // the first realtime snapshot replaces it once it arrives.
+              ensureChanRealtime(ticker, res);
             }
+
+            const data = currentChanData();
+            if (!data) return;
+            // Remember which snapshot this render used; if a newer realtime
+            // message arrives mid-draw the poller will redraw next cycle.
+            const drawRevision = chanDataRevision;
+
+            // Shapes are deliberately limited to the current viewport. Recreate
+            // them from the latest full cached result whenever the user
+            // pans/zooms or a new realtime snapshot arrives.
+            clearShapes(chart, chanShapeIds);
+            const newIds = await drawChanTheory(
+              chart,
+              data.raw_kline_list,
+              data.bi_list,
+              data.zs_list,
+              data.bsp_list,
+              visibleRange,
+            );
+            if (disposed) return;
+            chanShapeIds.push(...newIds);
+            chanDrawnRange = visibleRange;
+            chanDrawnRevision = drawRevision;
+            console.info("[Chan Theory] drawn", {
+              source: chanRealtimeResult ? "realtime" : "offline",
+              bi: data.bi_list.length,
+              zs: data.zs_list.length,
+              bsp: data.bsp_list.length,
+              shapes: newIds.length,
+              visibleRange,
+            });
           } catch (err) {
             console.error("[Chan Theory] fetch/draw failed", err);
           } finally {
@@ -453,7 +507,7 @@ export default function TradingViewChart({
             visibleRangeRefreshTimer = null;
           }
           clearShapes(chart, chanShapeIds);
-          chanOfflineShapeIds = [];
+          stopChanRealtime();
           chanDrawnRange = null;
           chanRefreshQueued = false;
           chanEnabled = false;
@@ -502,9 +556,12 @@ export default function TradingViewChart({
     return () => {
       disposed = true;
 
-        if (pollTimer !== null) {
+      chanRealtimeCleanup?.();
+      chanRealtimeCleanup = null;
+
+      if (pollTimer !== null) {
         window.clearInterval(pollTimer);
-        }
+      }
       if (visibleRangeRefreshTimer !== null) {
         window.clearTimeout(visibleRangeRefreshTimer);
       }

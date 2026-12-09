@@ -187,4 +187,5 @@ pub(crate) use domain::*;
 
 pub use config::{
     BSPointConfig, BiConfig, CPointConfig, CSegConfig, ChanConfig, GlobalConfig, ZSConfig,
+    analyze_config,
 };

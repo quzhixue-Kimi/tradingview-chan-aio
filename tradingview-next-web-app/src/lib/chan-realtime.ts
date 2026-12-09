@@ -1,32 +1,149 @@
-export type RealtimeBi = { idx: number; begin_time: number; end_time: number; begin_price: number; end_price: number; is_up: boolean; is_sure: boolean };
-export type RealtimeZs = { idx: number; begin_time: number; end_time: number; low: number; high: number; is_sure: boolean };
-export type RealtimeBsp = { time: number; price: number; is_buy: boolean; is_segment: boolean; kind: string };
-export type RealtimeResult = { symbol: string; resolution: string; version: number; bars: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>; bis: RealtimeBi[]; zss: RealtimeZs[]; bsps: RealtimeBsp[] };
+/**
+ * 实时缠论 WebSocket 客户端。
+ *
+ * 服务端（chan-core `realtime_api`）用 TwelveData tick 聚合成 3 分钟 K 线，
+ * 增量计算笔 / 中枢 / 买卖点，并把结果按与离线 `/api/chan/analyze`
+ * 完全相同的字段推回来，方便前端复用 `drawChanTheory`。
+ *
+ * 只支持 3 分钟周期；其它周期仍使用离线全量结果。
+ */
+
+import type { BiItem, BspItem, KLineItem, ZsItem } from "./chan-api";
+
+export type RealtimeChanResult = {
+  symbol: string;
+  resolution: string;
+  version: number;
+  raw_kline_list: KLineItem[];
+  bi_list: BiItem[];
+  zs_list: ZsItem[];
+  bsp_list: BspItem[];
+};
+
+type RealtimeErrorPayload = { type: "error"; message?: string };
+type RealtimeStatusPayload = { type: "status"; status?: string; message?: string };
 
 const REALTIME_URL = process.env.NEXT_PUBLIC_CHAN_REALTIME_WS_URL ?? "";
 
+const RECONNECT_INITIAL_DELAY_MS = 1_000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
+
+function toTicker(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  const bare = upper.includes(":") ? (upper.split(":").at(-1) ?? upper) : upper;
+  return bare.split(".")[0];
+}
+
+/**
+ * 订阅指定 symbol 的实时缠论结果。
+ *
+ * 返回一个取消函数：组件卸载或切换 symbol 时必须调用。
+ * 内部带自动重连，断线后按指数退避恢复。
+ */
 export function subscribeChanRealtime(
   symbol: string,
   resolution: string,
-  onResult: (result: RealtimeResult) => void,
+  onResult: (result: RealtimeChanResult) => void,
   onError?: (message: string) => void,
 ): () => void {
   if (!REALTIME_URL) {
     onError?.("NEXT_PUBLIC_CHAN_REALTIME_WS_URL is not configured");
     return () => {};
   }
+
   const url = new URL(REALTIME_URL);
-  url.searchParams.set("symbol", symbol.trim().toUpperCase().split(":").at(-1) ?? symbol);
+  url.searchParams.set("symbol", toTicker(symbol));
   url.searchParams.set("resolution", resolution);
-  url.searchParams.set("count", "1000");
-  const socket = new WebSocket(url);
-  socket.addEventListener("message", (event: MessageEvent<string>) => {
+
+  let closed = false;
+  let socket: WebSocket | null = null;
+  let reconnectTimer: number | null = null;
+  let reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer !== null) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const handleMessage = (event: MessageEvent<string>) => {
+    let payload: RealtimeChanResult | RealtimeErrorPayload | RealtimeStatusPayload;
     try {
-      const payload = JSON.parse(event.data) as RealtimeResult & { type?: string; message?: string };
-      if (payload.type === "error") onError?.(payload.message ?? "Realtime Chan error");
-      else if (Array.isArray(payload.bars)) onResult(payload);
-    } catch { onError?.("Invalid realtime Chan response"); }
-  });
-  socket.addEventListener("error", () => onError?.("Realtime Chan WebSocket error"));
-  return () => { if (socket.readyState < WebSocket.CLOSING) socket.close(1000, "study removed"); };
+      payload = JSON.parse(event.data) as
+        | RealtimeChanResult
+        | RealtimeErrorPayload
+        | RealtimeStatusPayload;
+    } catch {
+      onError?.("Invalid realtime Chan response");
+      return;
+    }
+
+    if ((payload as { type?: string }).type === "error") {
+      onError?.((payload as RealtimeErrorPayload).message ?? "Realtime Chan error");
+      return;
+    }
+
+    // 心跳 / 状态消息忽略。
+    if ((payload as { type?: string }).type === "status") return;
+
+    const result = payload as RealtimeChanResult;
+    if (Array.isArray(result.bi_list)) {
+      onResult(result);
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+
+    let next: WebSocket;
+    try {
+      next = new WebSocket(url);
+    } catch (error) {
+      onError?.(error instanceof Error ? error.message : String(error));
+      scheduleReconnect();
+      return;
+    }
+    socket = next;
+
+    next.addEventListener("open", () => {
+      reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
+      console.info("[Chan Realtime] connected", { symbol: toTicker(symbol), resolution });
+    });
+
+    next.addEventListener("message", handleMessage);
+
+    next.addEventListener("error", () => {
+      // 浏览器不提供错误细节，统一交给 close 处理。
+      console.warn("[Chan Realtime] socket error");
+    });
+
+    next.addEventListener("close", (event) => {
+      if (socket === next) socket = null;
+      if (closed) return;
+      console.warn("[Chan Realtime] closed", {
+        code: event.code,
+        reason: event.reason,
+        wasClean: event.wasClean,
+      });
+      scheduleReconnect();
+    });
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket && socket.readyState < WebSocket.CLOSING) {
+      socket.close(1000, "study removed");
+    }
+    socket = null;
+  };
 }

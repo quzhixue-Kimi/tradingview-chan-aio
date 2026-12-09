@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use chan_core::{
-    BarData, ChanConfig, ChanEngine,
-    common::{BSPointType, CFreq, MACDAlgo},
-    config::{BSPointTypeSet, ZSAlgo},
+    BarData, ChanEngine,
+    common::CFreq,
     domain::{CBi, CZS, Element},
+    analyze_config,
 };
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use reqwest::Client as HttpClient;
@@ -1044,36 +1044,6 @@ async fn query_kline_rows(
     Ok(result)
 }
 
-fn build_chan_config() -> ChanConfig {
-    let mut config = ChanConfig::default();
-    // 对齐 Python shared_chan_config.py: 必须开启 trigger_step 才会在 push_bar 时计算线段、中枢与买卖点
-    config.global_config.trigger_step = true;
-    config.zs_config.zs_algo = ZSAlgo::OverSeg;
-
-    let target_types = BSPointTypeSet::from_slice(&[
-        BSPointType::T1,
-        BSPointType::T2,
-        BSPointType::T3A,
-        BSPointType::T3B,
-    ]);
-    config.bs_point_config.b_conf.target_types = target_types;
-    config.bs_point_config.s_conf.target_types = target_types;
-    config.bs_point_config.set_divergence_rate(f64::INFINITY);
-    config.bs_point_config.set_bsp2_follow_1(true);
-    config.bs_point_config.set_bsp3_follow_1(false);
-    config.bs_point_config.set_strict_bsp3(false);
-    config.bs_point_config.set_bsp3_peak(false);
-    config.bs_point_config.set_bsp2s_follow_2(false);
-    config.bs_point_config.set_max_bs2_rate(0.9999);
-    config.bs_point_config.set_macd_algo(MACDAlgo::Peak);
-    config.bs_point_config.set_bs1_peak(false);
-    config.bs_point_config.b_conf.bsp1_only_multibi_zs = false;
-    config.bs_point_config.s_conf.bsp1_only_multibi_zs = false;
-    config.bs_point_config.set_min_zs_cnt(0);
-
-    config
-}
-
 fn run_chan_analyze(
     symbol: String,
     freq: CFreq,
@@ -1086,7 +1056,7 @@ fn run_chan_analyze(
         "no kline data found in DB for code={symbol}, level={db_level}"
     );
 
-    let mut engine = ChanEngine::new(build_chan_config());
+    let mut engine = ChanEngine::new(analyze_config());
     let mut raw = Vec::with_capacity(rows.len());
 
     for (idx, row) in rows.into_iter().enumerate() {
