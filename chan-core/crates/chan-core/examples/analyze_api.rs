@@ -532,6 +532,220 @@ async fn update_yahoo_level(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// 3m：Yahoo 1m -> 本地重采样
+// ---------------------------------------------------------------------------
+
+/// Yahoo 1m 只保留最近约 30 天，单次请求最多约 7~8 天；
+/// 与 Python `fetch_kline_csv.fetch_1m_from_yfinance` 的分段策略保持一致。
+const YAHOO_1M_MAX_DAYS: i64 = 29;
+const YAHOO_1M_CHUNK_DAYS: i64 = 7;
+/// 每次刷新 3m 时向前多取几天，顺带修正库里可能残留的错误尾部 bar。
+const THREE_MIN_BACKFILL_DAYS: i64 = 5;
+
+/// 请求一段（<= 7 天）Yahoo 1m 数据，并把时间转换成美东墙钟。
+async fn fetch_yahoo_1m_chunk(
+    http: &HttpClient,
+    code: &str,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+) -> Result<Vec<KlineUpsert>> {
+    let period1 = chrono_tz::America::New_York
+        .from_local_datetime(&start)
+        .earliest()
+        .context("cannot convert 1m start to New York time")?
+        .with_timezone(&Utc)
+        .timestamp();
+    let period2 = chrono_tz::America::New_York
+        .from_local_datetime(&end)
+        .earliest()
+        .context("cannot convert 1m end to New York time")?
+        .with_timezone(&Utc)
+        .timestamp();
+    let url = format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{code}?period1={period1}&period2={period2}&interval=1m&events=history"
+    );
+    let response = http
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 chan-core analyze-api")
+        .send()
+        .await
+        .with_context(|| format!("Yahoo Finance 1m request failed: {code}"))?;
+    let status = response.status();
+    let response_text = response
+        .text()
+        .await
+        .with_context(|| format!("failed reading Yahoo Finance 1m response: {code}"))?;
+    anyhow::ensure!(
+        status.is_success(),
+        "Yahoo Finance returned HTTP {status} for {code} 1m: {response_text}"
+    );
+    let parsed: YahooChartResponse = serde_json::from_str(&response_text)
+        .with_context(|| format!("invalid Yahoo Finance 1m response: {code}"))?;
+    if let Some(error) = parsed.chart.error {
+        anyhow::bail!("Yahoo Finance 1m API error for {code}: {error}");
+    }
+    let chart = parsed
+        .chart
+        .result
+        .and_then(|mut entries| (!entries.is_empty()).then(|| entries.remove(0)))
+        .with_context(|| format!("Yahoo Finance returned no 1m data for {code}"))?;
+    let Some(timestamps) = chart.timestamp else {
+        return Ok(Vec::new());
+    };
+    let quote = chart
+        .indicators
+        .quote
+        .into_iter()
+        .next()
+        .context("Yahoo Finance 1m response is missing quote data")?;
+
+    let mut rows = Vec::with_capacity(timestamps.len());
+    for idx in 0..timestamps.len() {
+        let (Some(open), Some(high), Some(low), Some(close)) = (
+            quote.open.get(idx).copied().flatten(),
+            quote.high.get(idx).copied().flatten(),
+            quote.low.get(idx).copied().flatten(),
+            quote.close.get(idx).copied().flatten(),
+        ) else {
+            continue;
+        };
+        rows.push(KlineUpsert {
+            time: market_naive_datetime(timestamps[idx])?,
+            open,
+            high,
+            low,
+            close,
+            volume: quote.volume.get(idx).copied().flatten().unwrap_or(0),
+        });
+    }
+    Ok(rows)
+}
+
+/// 1 分钟 bar 重采样成 3 分钟 bar。
+///
+/// 与 Python 的 `resample_ohlcv(..., "3min")` 对齐：以当天 00:00 为锚点、
+/// 左闭左开、标签取左端（bar 开始时间）。额外做两件事：
+/// - 只保留美股常规时段 09:30（含）– 16:00（不含），与实时聚合一致；
+/// - 丢弃尚未收盘的最后一个 3m 桶，避免把半截 bar 固化进离线数据。
+fn resample_1m_to_3m(bars: &[KlineUpsert], now_et: NaiveDateTime) -> Vec<KlineUpsert> {
+    let mut buckets: std::collections::BTreeMap<NaiveDateTime, KlineUpsert> =
+        std::collections::BTreeMap::new();
+    for bar in bars {
+        let minutes = i64::from(bar.time.hour()) * 60 + i64::from(bar.time.minute());
+        // 09:30 正好落在 3 分钟边界上（570 % 3 == 0）。
+        if !(9 * 60 + 30..16 * 60).contains(&minutes) {
+            continue;
+        }
+        let bucket_minutes = minutes - minutes.rem_euclid(3);
+        let bucket_start = bar
+            .time
+            .date()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is valid")
+            + chrono::Duration::minutes(bucket_minutes);
+        if bucket_start + chrono::Duration::minutes(3) > now_et {
+            continue;
+        }
+        buckets
+            .entry(bucket_start)
+            .and_modify(|aggregated| {
+                aggregated.high = aggregated.high.max(bar.high);
+                aggregated.low = aggregated.low.min(bar.low);
+                aggregated.close = bar.close;
+                aggregated.volume = aggregated.volume.saturating_add(bar.volume);
+            })
+            .or_insert(KlineUpsert {
+                time: bucket_start,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+            });
+    }
+    buckets.into_values().collect()
+}
+
+/// 拉取最近约 29 天的 1m 数据，重采样为 3m 并 UPSERT 到 kline（level='3m'）。
+///
+/// 库里已有 3m 数据时从 `latest - THREE_MIN_BACKFILL_DAYS` 开始增量刷新；
+/// 没有数据或数据太旧时退回 Yahoo 1m 的最长窗口（约 29 天）。
+async fn update_yahoo_level_3m(http: &HttpClient, client: &Client, code: &str) -> Result<()> {
+    let now_et = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .naive_local();
+    let window_start = (now_et.date() - chrono::Duration::days(YAHOO_1M_MAX_DAYS))
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is valid");
+    let start = match latest_kline_time(client, code, "3m").await? {
+        Some(latest) => {
+            let backfill = (latest.date() - chrono::Duration::days(THREE_MIN_BACKFILL_DAYS))
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight is valid");
+            backfill.max(window_start)
+        }
+        None => window_start,
+    };
+    if start >= now_et {
+        return Ok(());
+    }
+
+    // 分段请求 1m；单段失败只跳过该段（与 Python 行为一致）。
+    // 用 BTreeMap 按时间去重，避免分段边界重复的 1m bar 把 volume 加两次。
+    let mut one_minute: std::collections::BTreeMap<NaiveDateTime, KlineUpsert> =
+        std::collections::BTreeMap::new();
+    let mut cursor = start;
+    while cursor < now_et {
+        let end = (cursor + chrono::Duration::days(YAHOO_1M_CHUNK_DAYS)).min(now_et);
+        match fetch_yahoo_1m_chunk(http, code, cursor, end).await {
+            Ok(rows) => {
+                for row in rows {
+                    one_minute.insert(row.time, row);
+                }
+            }
+            Err(error) => {
+                eprintln!("[UPDATE] 1m chunk {code} {cursor}..{end} failed: {error:#}");
+            }
+        }
+        cursor = end;
+    }
+    anyhow::ensure!(
+        !one_minute.is_empty(),
+        "Yahoo Finance returned no usable 1m bars for {code}"
+    );
+
+    let one_minute: Vec<KlineUpsert> = one_minute.into_values().collect();
+    let three_minute = resample_1m_to_3m(&one_minute, now_et);
+    anyhow::ensure!(!three_minute.is_empty(), "no closed 3m bars resampled for {code}");
+
+    let upserted = upsert_klines(client, code, "3m", &three_minute).await?;
+
+    // 盘中刷新时清理当前正在形成的 3m 桶：它可能被 Python 侧盘中导入写过，
+    // 但这里不会重新生成（未收盘），留在库里会被当成完整 bar 参与计算。
+    let now_minutes = i64::from(now_et.hour()) * 60 + i64::from(now_et.minute());
+    if (9 * 60 + 30..16 * 60).contains(&now_minutes) {
+        let current_bucket = now_et
+            .date()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is valid")
+            + chrono::Duration::minutes(now_minutes - now_minutes.rem_euclid(3));
+        client
+            .execute(
+                "DELETE FROM kline WHERE code = $1 AND level = '3m' AND \"time\" = $2",
+                &[&code, &current_bucket],
+            )
+            .await?;
+    }
+
+    println!(
+        "[UPDATE] code={code} level=3m source=1m fetched={} resampled={} upserted={upserted}",
+        one_minute.len(),
+        three_minute.len()
+    );
+    Ok(())
+}
+
 async fn read_1h_rows(client: &Client, code: &str) -> Result<Vec<KlineUpsert>> {
     let rows = client.query(
         r#"SELECT "time", open::double precision, high::double precision,
@@ -617,6 +831,13 @@ async fn refresh_requested_level(
 ) -> Result<()> {
     match level {
         "3m" => {
+            // Yahoo 不直接提供 3m：用 1m 数据本地重采样后写入 kline，
+            // 与 Python 离线流水线（fetch_kline_csv + import_kline_standalone）一致。
+            // 刷新失败时退回“库里有历史数据就继续用”的语义，避免临时网络故障
+            // 让 /api/chan/analyze 直接失败。
+            if let Err(error) = update_yahoo_level_3m(http, client, code).await {
+                eprintln!("[UPDATE] 3m refresh failed for {code}: {error:#}");
+            }
             let exists = client
                 .query_opt(
                     "SELECT 1 FROM kline WHERE code = $1 AND level = $2 LIMIT 1",
