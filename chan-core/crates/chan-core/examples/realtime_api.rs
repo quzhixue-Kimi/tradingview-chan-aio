@@ -1016,10 +1016,11 @@ async fn twelvedata_supervisor(
 async fn send_subscribe<S>(sink: &mut S, symbol: &str)
 where
     S: futures_util::Sink<ClientMessage> + Unpin,
+    <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
     let payload = json!({ "action": "subscribe", "params": { "symbols": symbol } }).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
-        eprintln!("[twelvedata] subscribe send failed symbol={symbol}: {error}");
+        eprintln!("[twelvedata] subscribe send failed symbol={symbol}: {error:?}");
     } else {
         println!("[twelvedata] subscribed symbol={symbol}");
     }
@@ -1028,10 +1029,11 @@ where
 async fn send_unsubscribe<S>(sink: &mut S, symbol: &str)
 where
     S: futures_util::Sink<ClientMessage> + Unpin,
+    <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
     let payload = json!({ "action": "unsubscribe", "params": { "symbols": symbol } }).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
-        eprintln!("[twelvedata] unsubscribe send failed symbol={symbol}: {error}");
+        eprintln!("[twelvedata] unsubscribe send failed symbol={symbol}: {error:?}");
     } else {
         println!("[twelvedata] unsubscribed symbol={symbol}");
     }
