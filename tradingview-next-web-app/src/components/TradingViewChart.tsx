@@ -330,7 +330,17 @@ export default function TradingViewChart({
             ticker,
             res,
             (result) => {
-              if (disposed || chanRealtimeKey !== key) return;
+              console.log("[TradingViewChart] onResult called", {
+                disposed,
+                chanRealtimeKey,
+                key,
+                bi_count: result.bi_list?.length,
+              });
+              if (disposed || chanRealtimeKey !== key) {
+                console.warn("[TradingViewChart] onResult rejected: disposed or key mismatch");
+                return;
+              }
+              console.log("[TradingViewChart] updating chanRealtimeResult");
               chanRealtimeResult = result;
               // Force the poller to redraw with the fresh snapshot.
               chanDataRevision += 1;

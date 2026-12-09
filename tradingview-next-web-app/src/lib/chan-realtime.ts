@@ -71,6 +71,8 @@ export function subscribeChanRealtime(
   };
 
   const handleMessage = (event: MessageEvent<string>) => {
+    console.log("[Chan Realtime] received message:", event.data.substring(0, 500));
+    
     let payload: RealtimeChanResult | RealtimeErrorPayload | RealtimeStatusPayload;
     try {
       payload = JSON.parse(event.data) as
@@ -91,8 +93,21 @@ export function subscribeChanRealtime(
     if ((payload as { type?: string }).type === "status") return;
 
     const result = payload as RealtimeChanResult;
+    console.log("[Chan Realtime] parsed result:", {
+      symbol: result.symbol,
+      resolution: result.resolution,
+      version: result.version,
+      bi_count: result.bi_list?.length,
+      zs_count: result.zs_list?.length,
+      bsp_count: result.bsp_list?.length,
+      is_array: Array.isArray(result.bi_list),
+    });
+    
     if (Array.isArray(result.bi_list)) {
+      console.log("[Chan Realtime] calling onResult with", result.bi_list.length, "bis");
       onResult(result);
+    } else {
+      console.warn("[Chan Realtime] bi_list is not an array:", result.bi_list);
     }
   };
 

@@ -285,23 +285,39 @@ impl SymbolState {
 
     /// 处理一个 tick；返回 `true` 表示有一根 3m bar 已确认并写入引擎。
     fn on_tick(&mut self, price: f64, ts_ms: i64) -> bool {
+        eprintln!(
+            "[realtime] on_tick symbol={} price={} ts_ms={} last_bar_time={:?}",
+            self.symbol, price, ts_ms, self.last_bar_time
+        );
+        
         if !price.is_finite() || price <= 0.0 {
+            eprintln!("[realtime] on_tick rejected: invalid price");
             return false;
         }
         if !in_rth(ts_ms) {
+            eprintln!("[realtime] on_tick rejected: not in RTH");
             return false;
         }
 
         let start_ms = ts_ms - ts_ms.rem_euclid(BAR_MS);
-        if self
-            .last_bar_time
-            .is_some_and(|last| start_ms <= last)
-        {
-            // 已经确认过的窗口，忽略迟到 tick。
-            return false;
+        eprintln!(
+            "[realtime] on_tick: ts_ms={} BAR_MS={} rem={} start_ms={}",
+            ts_ms, BAR_MS, ts_ms.rem_euclid(BAR_MS), start_ms
+        );
+        
+        if let Some(last) = self.last_bar_time {
+            if start_ms <= last {
+                eprintln!(
+                    "[realtime] on_tick rejected: already confirmed start_ms={} last={}",
+                    start_ms, last
+                );
+                // 已经确认过的窗口，忽略迟到 tick。
+                return false;
+            }
         }
 
         if self.window.is_none() {
+            eprintln!("[realtime] on_tick: new window start_ms={}", start_ms);
             self.window = Some(FormingWindow::new(start_ms, price));
             return false;
         }
@@ -311,14 +327,23 @@ impl SymbolState {
             .as_mut()
             .expect("window was initialized above");
         if window.start_ms == start_ms {
+            eprintln!("[realtime] on_tick: update window start_ms={}", start_ms);
             window.update(price);
             return false;
         }
         if start_ms < window.start_ms {
+            eprintln!(
+                "[realtime] on_tick rejected: out of order start_ms={} window_start={}",
+                start_ms, window.start_ms
+            );
             // 乱序 tick（时间早于当前窗口），忽略。
             return false;
         }
 
+        eprintln!(
+            "[realtime] on_tick: closing window start_ms={} -> new_window_start_ms={}",
+            window.start_ms, start_ms
+        );
         let closed = std::mem::replace(window, FormingWindow::new(start_ms, price));
         self.commit(closed)
     }
@@ -336,11 +361,18 @@ impl SymbolState {
     }
 
     fn commit(&mut self, window: FormingWindow) -> bool {
-        if self
-            .last_bar_time
-            .is_some_and(|last| window.start_ms <= last)
-        {
-            return false;
+        eprintln!(
+            "[realtime] commit start_ms={} symbol={}",
+            window.start_ms, self.symbol
+        );
+        if let Some(last) = self.last_bar_time {
+            if window.start_ms <= last {
+                eprintln!(
+                    "[realtime] commit rejected: already confirmed start_ms={} last={}",
+                    window.start_ms, last
+                );
+                return false;
+            }
         }
         let bar = Bar {
             time_ms: window.start_ms,
@@ -362,6 +394,12 @@ impl SymbolState {
             .push_bar(self.freq, &BarData::new(dt, bar.open, bar.high, bar.low, bar.close, bar.volume))
         {
             Ok(()) => {
+                eprintln!(
+                    "[realtime] commit success symbol={} time={} open={} high={} low={} close={}",
+                    self.symbol,
+                    et_time_string(bar.time_ms),
+                    bar.open, bar.high, bar.low, bar.close
+                );
                 self.bars.push(bar);
                 self.last_bar_time = Some(bar.time_ms);
                 self.version += 1;
@@ -1084,8 +1122,13 @@ async fn actor_main(
                         }
                     }
                     Cmd::Tick { symbol, price, ts_ms } => {
+                        eprintln!(
+                            "[realtime] actor received tick symbol={} price={} ts_ms={}",
+                            symbol, price, ts_ms
+                        );
                         if let Some(state) = symbols.get_mut(&symbol) {
                             if state.on_tick(price, ts_ms) {
+                                eprintln!("[realtime] tick produced new bar, broadcasting symbol={}", symbol);
                                 broadcast(state);
                             }
                         }
@@ -1270,7 +1313,8 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({"type":"subscribe","symbol":symbol,"interval":"1min"}).to_string();
+    let payload = json!({"action":"subscribe","params":{"symbols":symbol}}).to_string();
+    eprintln!("[twelvedata] sending subscribe: {}", payload);
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] subscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1297,27 +1341,47 @@ fn handle_twelvedata_text(
     current_subscribed: &mut Option<String>,
     next_subscribe: &mut NextSubscribe,
 ) {
+    eprintln!("[twelvedata] raw message: {}", text);
     let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        eprintln!("[twelvedata] failed to parse JSON: {text}");
         return;
     };
+    
+    eprintln!("[twelvedata] parsed event: {:?}", payload.get("event"));
+    
     match payload.get("event").and_then(Value::as_str) {
-        Some("price") => {
+        Some("price") | Some("quote") => {
+            // TwelveData basic plan 可能发送 quote 而不是 price
+            let event_name = payload.get("event").and_then(Value::as_str).unwrap_or("unknown");
             let Some(symbol) = payload.get("symbol").and_then(Value::as_str) else {
+                eprintln!("[twelvedata] {event_name} event missing symbol: {text}");
                 return;
             };
-            let Some(price) = json_f64(payload.get("price")) else {
+            // 尝试不同的字段名：price 或 ask_price/ask_price（quote）
+            let price = if event_name == "price" {
+                json_f64(payload.get("price"))
+            } else {
+                // quote 事件可能有 ask_price, bid_price, 或 price
+                json_f64(payload.get("ask_price"))
+                    .or_else(|| json_f64(payload.get("price")))
+                    .or_else(|| json_f64(payload.get("bid_price")))
+            };
+            let Some(price) = price else {
+                eprintln!("[twelvedata] {event_name} event missing price fields: {text}");
                 return;
             };
             let Some(ts) = payload.get("timestamp").and_then(Value::as_i64) else {
+                eprintln!("[twelvedata] {event_name} event missing timestamp: {text}");
                 return;
             };
             // TwelveData 的 timestamp 是真实的 Unix 秒（UTC）。
             let ts_ms = if ts > 10_000_000_000 { ts } else { ts * 1000 };
-            let _ = cmd_tx.send(Cmd::Tick {
-                symbol: symbol.trim().to_ascii_uppercase(),
-                price,
-                ts_ms,
-            });
+            let sym = symbol.trim().to_ascii_uppercase();
+            eprintln!(
+                "[twelvedata] received {event_name} symbol={} price={} ts={} ts_ms={}",
+                sym, price, ts, ts_ms
+            );
+            let _ = cmd_tx.send(Cmd::Tick { symbol: sym, price, ts_ms });
         }
         Some("subscribe-status") => {
             // TwelveData WebSocket API 的 subscribe-status 响应格式：
