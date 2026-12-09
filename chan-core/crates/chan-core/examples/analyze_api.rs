@@ -231,6 +231,12 @@ fn parse_level(level: &str) -> Result<(CFreq, &'static str, &'static str)> {
     Ok((CFreq::parse(db_level)?, db_level, resp_level))
 }
 
+/// 把 kline 时间戳格式化成 **美东墙钟** 字符串（如 "2026/12/08 09:30"）。
+///
+/// 注意：DB 里 kline."time" 存的是 naive 的美东墙钟时间，`query_kline_rows`
+/// 用 `naive_dt.and_utc()` 把它当成 UTC 继续传递，因此这里绝不能再做时区转换，
+/// 否则会额外减去 4/5 小时。前端 `parseTimeToUnixSec` / `parseTimeToUnixMs`
+/// 会负责把美东墙钟时间换算成真正的 UTC 时间戳。
 fn time_string(value: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(value)
         .map(|dt| dt.format("%Y/%m/%d %H:%M").to_string())

@@ -84,8 +84,10 @@ export function parseTimeToUnixSec(timeStr: string): number | null {
       }
     }
 
-    // Keep shape timestamps on the same US/Eastern session timeline used by
-    // the approximate real-time chart bars.
+    // Backend stores kline times as US/Eastern wall-clock (naive) values and
+    // emits them verbatim, e.g. "2026/12/08 09:30" for the 09:30 ET bar.
+    // Convert ET -> UTC here so shapes land on the same timeline as the
+    // TradingView bars (must match parseTimeToUnixMs in offline-utils.ts).
     const isDst = isUsDst(y, m - 1, d);
     const utcOffsetHours = isDst ? 4 : 5;
     const ms = Date.UTC(y, m - 1, d, hour + utcOffsetHours, minute, second);

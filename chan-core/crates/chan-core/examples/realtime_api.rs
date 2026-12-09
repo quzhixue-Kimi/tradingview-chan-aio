@@ -473,24 +473,10 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
         last_offline.map(|t| et_time_string(t)).unwrap_or_default()
     );
 
-    if config.gapfill && !config.twelvedata_key.is_empty() {
-        let now_ms = Utc::now().timestamp_millis();
-        match fetch_rest_1m(&config.http, &config.twelvedata_key, symbol).await {
-            Ok(one_minute) => {
-                let mut three_minute = resample_1m_to_3m(&one_minute, now_ms);
-                if let Some(last) = last_offline {
-                    three_minute.retain(|bar| bar.time_ms > last);
-                }
-                three_minute.retain(|bar| bar.time_ms + BAR_MS <= now_ms);
-                let count = three_minute.len();
-                bars.extend(three_minute);
-                println!("[warmup] gapfill added symbol={symbol} bars={count} (after dedup)");
-            }
-            Err(error) => {
-                eprintln!("[warmup] twelveData gap-fill failed symbol={symbol}: {error:#}");
-            }
-        }
-    }
+    // 不再通过 TwelveData REST 补全 gap：
+    // 1. TwelveData REST 1m 本身有延迟，不如直接用 DB 已重采好的 3m
+    // 2. WebSocket tick 会实时更新 3m bar（通过 on_tick）
+    // 3. warm_up 后，WebSocket 连接会自动订阅并接收 tick，驱动 3m bar 更新
 
     bars.sort_by_key(|bar| bar.time_ms);
     bars.dedup_by_key(|bar| bar.time_ms);
@@ -577,6 +563,8 @@ async fn fetch_offline_bars(
 async fn fetch_kline_from_db(client: &Client, symbol: &str) -> anyhow::Result<Vec<Bar>> {
     println!("[warmup] fetching 3m kline from database for symbol={symbol}");
     
+    let now_et = Utc::now().with_timezone(&New_York).naive_local();
+    
     const SQL: &str = r#"
         SELECT "time", 
                open::double precision, 
@@ -586,23 +574,30 @@ async fn fetch_kline_from_db(client: &Client, symbol: &str) -> anyhow::Result<Ve
                volume
         FROM kline
         WHERE code = $1 AND level = '3m'
+          AND "time" + interval '3 minutes' <= $2
         ORDER BY "time" ASC
     "#;
     
     let rows = client
-        .query_typed(SQL, &[(&symbol, Type::TEXT)])
+        .query_typed(SQL, &[(&symbol, Type::TEXT), (&now_et, Type::TIMESTAMP)])
         .await
         .with_context(|| format!("failed to query kline for {symbol}"))?;
     
     let count = rows.len();
-    println!("[warmup] fetched {count} bars from database for symbol={symbol}");
+    println!("[warmup] fetched {count} closed bars from database for symbol={symbol}");
     
     let mut bars = Vec::with_capacity(count);
     for row in rows {
         let time: NaiveDateTime = row.get("time");
-        let time_ms = time
-            .and_utc()
-            .timestamp_millis();
+        // kline."time" 存的是美东墙钟 naive 时间，必须先换算成真实 UTC 毫秒，
+        // 否则和 TwelveData tick（真 UTC）不在同一时间轴上，
+        // 输出给前端的 et_time_string 也会整体偏移 4/5 小时。
+        let Some(time_ms) = et_wall_to_utc_ms(time) else {
+            eprintln!(
+                "[warmup] skip ambiguous kline time symbol={symbol} time={time}"
+            );
+            continue;
+        };
         
         let open: f64 = row.get(1);
         let high: f64 = row.get(2);
@@ -708,38 +703,6 @@ async fn fetch_rest_1m(
     bars.sort_by_key(|bar| bar.time_ms);
     println!("[twelvedata] 1m bars={}", bars.len());
     Ok(bars)
-}
-
-/// 1 分钟 bar 重采样成 3 分钟 bar（左标签，与离线 DB 的 3m 基准一致）。
-fn resample_1m_to_3m(bars: &[Bar], now_ms: i64) -> Vec<Bar> {
-    let mut buckets: BTreeMap<i64, Bar> = BTreeMap::new();
-    for bar in bars {
-        if !in_rth(bar.time_ms) {
-            continue;
-        }
-        let start_ms = bar.time_ms - bar.time_ms.rem_euclid(BAR_MS);
-        // 只保留已经收盘的完整 3 分钟窗口。
-        if start_ms + BAR_MS > now_ms {
-            continue;
-        }
-        buckets
-            .entry(start_ms)
-            .and_modify(|aggregated| {
-                aggregated.high = aggregated.high.max(bar.high);
-                aggregated.low = aggregated.low.min(bar.low);
-                aggregated.close = bar.close;
-                aggregated.volume += bar.volume;
-            })
-            .or_insert(Bar {
-                time_ms: start_ms,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: bar.close,
-                volume: bar.volume,
-            });
-    }
-    buckets.into_values().collect()
 }
 
 // ---------------------------------------------------------------------------
