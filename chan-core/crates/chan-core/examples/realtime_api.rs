@@ -50,7 +50,7 @@ use std::{
     env,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -86,6 +86,19 @@ const TWELVEDATA_WS: &str = "wss://ws.twelvedata.com/v1/quotes/price";
 const TWELVEDATA_REST: &str = "https://api.twelvedata.com";
 
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 详细调试日志开关（逐 tick、TwelveData 原始消息、心跳等）。
+/// 默认关闭；启动时设置环境变量 `REALTIME_DEBUG=1`（或 true / yes / on）打开。
+static DEBUG_LOG: AtomicBool = AtomicBool::new(false);
+
+/// 仅在 `REALTIME_DEBUG` 打开时输出；参数在关闭时不会被求值。
+macro_rules! debug_log {
+    ($($arg:tt)*) => {
+        if DEBUG_LOG.load(Ordering::Relaxed) {
+            eprintln!($($arg)*);
+        }
+    };
+}
 
 // ---------------------------------------------------------------------------
 // 对外协议
@@ -303,29 +316,29 @@ impl SymbolState {
 
     /// 处理一个 tick；返回 `true` 表示有一根 3m bar 已确认并写入引擎。
     fn on_tick(&mut self, price: f64, ts_ms: i64) -> bool {
-        eprintln!(
+        debug_log!(
             "[realtime] on_tick symbol={} price={} ts_ms={} last_bar_time={:?}",
             self.symbol, price, ts_ms, self.last_bar_time
         );
         
         if !price.is_finite() || price <= 0.0 {
-            eprintln!("[realtime] on_tick rejected: invalid price");
+            debug_log!("[realtime] on_tick rejected: invalid price");
             return false;
         }
         if !in_rth(ts_ms) {
-            eprintln!("[realtime] on_tick rejected: not in RTH");
+            debug_log!("[realtime] on_tick rejected: not in RTH");
             return false;
         }
 
         let start_ms = ts_ms - ts_ms.rem_euclid(BAR_MS);
-        eprintln!(
+        debug_log!(
             "[realtime] on_tick: ts_ms={} BAR_MS={} rem={} start_ms={}",
             ts_ms, BAR_MS, ts_ms.rem_euclid(BAR_MS), start_ms
         );
         
         if let Some(last) = self.last_bar_time {
             if start_ms <= last {
-                eprintln!(
+                debug_log!(
                     "[realtime] on_tick rejected: already confirmed start_ms={} last={}",
                     start_ms, last
                 );
@@ -335,7 +348,7 @@ impl SymbolState {
         }
 
         if self.window.is_none() {
-            eprintln!("[realtime] on_tick: new window start_ms={}", start_ms);
+            debug_log!("[realtime] on_tick: new window start_ms={}", start_ms);
             self.window = Some(FormingWindow::new(start_ms, price));
             return false;
         }
@@ -345,12 +358,12 @@ impl SymbolState {
             .as_mut()
             .expect("window was initialized above");
         if window.start_ms == start_ms {
-            eprintln!("[realtime] on_tick: update window start_ms={}", start_ms);
+            debug_log!("[realtime] on_tick: update window start_ms={}", start_ms);
             window.update(price);
             return false;
         }
         if start_ms < window.start_ms {
-            eprintln!(
+            debug_log!(
                 "[realtime] on_tick rejected: out of order start_ms={} window_start={}",
                 start_ms, window.start_ms
             );
@@ -358,7 +371,7 @@ impl SymbolState {
             return false;
         }
 
-        eprintln!(
+        debug_log!(
             "[realtime] on_tick: closing window start_ms={} -> new_window_start_ms={}",
             window.start_ms, start_ms
         );
@@ -381,7 +394,7 @@ impl SymbolState {
     /// 一个 3m 窗口收盘。若它前面存在缺口，先暂存到 `held`，等 REST 补洞后再按序提交。
     fn commit(&mut self, window: FormingWindow) -> bool {
         if matches!(self.last_bar_time, Some(last) if window.start_ms <= last) {
-            eprintln!(
+            debug_log!(
                 "[realtime] commit rejected: already confirmed start_ms={} symbol={}",
                 window.start_ms, self.symbol
             );
@@ -499,13 +512,13 @@ impl SymbolState {
 
     /// 直接把 bar 推入引擎（不检查缺口）。
     fn commit_unchecked(&mut self, bar: Bar) -> bool {
-        eprintln!(
+        debug_log!(
             "[realtime] commit start_ms={} symbol={}",
             bar.time_ms, self.symbol
         );
         if let Some(last) = self.last_bar_time {
             if bar.time_ms <= last {
-                eprintln!(
+                debug_log!(
                     "[realtime] commit rejected: already confirmed start_ms={} last={}",
                     bar.time_ms, last
                 );
@@ -1330,7 +1343,7 @@ async fn handle_browser(socket: WebSocket, state: AppState, query: SubscribeQuer
                     break;
                 }
 
-                println!(
+                debug_log!(
                     "[realtime] heartbeat ping sent id={id} symbol={symbol}"
                 );
             }
@@ -1415,7 +1428,7 @@ async fn actor_main(
                         }
                     }
                     Cmd::Tick { symbol, price, ts_ms } => {
-                        eprintln!(
+                        debug_log!(
                             "[realtime] actor received tick symbol={} price={} ts_ms={}",
                             symbol, price, ts_ms
                         );
@@ -1425,7 +1438,7 @@ async fn actor_main(
                                 changed |= backfill_cycle(&config, state, false).await > 0;
                             }
                             if changed {
-                                eprintln!("[realtime] new bar(s) committed, broadcasting symbol={}", symbol);
+                                debug_log!("[realtime] new bar(s) committed, broadcasting symbol={}", symbol);
                                 broadcast(state);
                             }
                         }
@@ -1653,13 +1666,13 @@ fn handle_twelvedata_text(
     current_subscribed: &mut Option<String>,
     next_subscribe: &mut NextSubscribe,
 ) {
-    eprintln!("[twelvedata] raw message: {}", text);
+    debug_log!("[twelvedata] raw message: {}", text);
     let Ok(payload) = serde_json::from_str::<Value>(text) else {
         eprintln!("[twelvedata] failed to parse JSON: {text}");
         return;
     };
     
-    eprintln!("[twelvedata] parsed event: {:?}", payload.get("event"));
+    debug_log!("[twelvedata] parsed event: {:?}", payload.get("event"));
     
     match payload.get("event").and_then(Value::as_str) {
         Some("price") | Some("quote") => {
@@ -1689,7 +1702,7 @@ fn handle_twelvedata_text(
             // TwelveData 的 timestamp 是真实的 Unix 秒（UTC）。
             let ts_ms = if ts > 10_000_000_000 { ts } else { ts * 1000 };
             let sym = symbol.trim().to_ascii_uppercase();
-            eprintln!(
+            debug_log!(
                 "[twelvedata] received {event_name} symbol={} price={} ts={} ts_ms={}",
                 sym, price, ts, ts_ms
             );
@@ -1735,6 +1748,13 @@ async fn main() -> anyhow::Result<()> {
     let gapfill = env::var("REALTIME_GAPFILL")
         .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
+    let debug = env::var("REALTIME_DEBUG")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    DEBUG_LOG.store(debug, Ordering::Relaxed);
+    if debug {
+        println!("[realtime] REALTIME_DEBUG on: verbose tick / raw-message logging enabled");
+    }
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL is required for fetching 3m kline from database")?;
     let http = reqwest::Client::builder()
