@@ -15,6 +15,18 @@ from pydantic import BaseModel, Field
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger("chan_api.backtest")
+logger.setLevel(logging.INFO)
+if not any(
+  isinstance(h, logging.FileHandler)
+  and getattr(h, "baseFilename", "") == "/tmp/chan_api_server.log"
+  for h in logger.handlers
+):
+  _fh = logging.FileHandler("/tmp/chan_api_server.log", encoding="utf-8")
+  _fh.setFormatter(
+    logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+  )
+  logger.addHandler(_fh)
+logger.propagate = False
 
 router = APIRouter()
 
@@ -53,7 +65,8 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistryItem] = {
     allow_run_all=True,
     timeout_seconds=1800,
     output_dir="user_strategy_v6_bspzs/results",
-    market_summary_file="market_all_summary_v6_bspzs.csv",
+    market_summary_file="market_trading_signal_digest_last_per_symbol_v6_bspzs.csv",
+    # market_summary_file="market_all_summary_v6_bspzs.csv",
   ),
   "v7_bi": StrategyRegistryItem(
     strategy_id="v7_bi",
@@ -433,7 +446,9 @@ def _execute_strategies(
   return [results_map[item.strategy_id] for item in strategy_items]
 
 
-def _run_post_backtest_tasks(req: BacktestRunRequest, requested_strategies: list[str]) -> None:
+def _run_post_backtest_tasks(
+  req: BacktestRunRequest, requested_strategies: list[str]
+) -> None:
   try:
     from daily_workflow_scheduler import (
       WorkflowConfig,

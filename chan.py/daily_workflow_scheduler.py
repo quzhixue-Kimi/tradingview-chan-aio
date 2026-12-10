@@ -124,6 +124,7 @@ class WorkflowConfig:
   retry_delay_hours: int = 1
   retry_max_attempts: int = 3
   skip_backtest: bool = False
+  notify_aggregate: str = "bystock"
 
 
 def normalize_bool(v) -> bool:
@@ -302,6 +303,7 @@ def send_digest_telegram(
   messages: list[str] = []
   filtered_rows: list[dict] = []
   new_state_items: dict = {}
+  skipped_dedup_count = 0
 
   for row in rows:
     if "aggregated_summary_text" in row:
@@ -321,6 +323,7 @@ def send_digest_telegram(
     already_sent = dedup_key in sent_items
 
     if deduplicate and (not resend_existing) and already_sent:
+      skipped_dedup_count += 1
       new_state_items[dedup_key] = sent_items[dedup_key]
       continue
 
@@ -345,6 +348,15 @@ def send_digest_telegram(
       "last_sent_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
       "digest_file": str(digest_path),
     }
+
+  logger.info(
+    "[NOTIFY] prepared strategy_id=%s digest_rows=%s skipped_dedup=%s to_send=%s dry_run=%s",
+    strategy_id,
+    len(rows),
+    skipped_dedup_count,
+    len(messages),
+    dry_run,
+  )
 
   if not messages:
     return {
@@ -373,8 +385,11 @@ def send_digest_telegram(
     }
 
   sent = []
+  failed = []
   now_utc = datetime.utcnow().isoformat(timespec="seconds") + "Z"
-  for row, msg in zip(filtered_rows, messages):
+  total_to_send = len(filtered_rows)
+
+  for idx, (row, msg) in enumerate(zip(filtered_rows, messages), start=1):
     subject_parts = ["缠论信号", strategy_id]
     symbol = str(row.get("symbol", "") or "").strip()
     event_type = str(row.get("event_type", "") or "").strip()
@@ -382,8 +397,22 @@ def send_digest_telegram(
       subject_parts.append(symbol)
     if event_type:
       subject_parts.append(event_type)
-    email_data = send_email(" - ".join(subject_parts), msg)
-    send_discord_message(msg)
+
+    try:
+      email_data = send_email(" - ".join(subject_parts), msg)
+      send_discord_message(msg)
+      logger.info("[NOTIFY] sent (%s/%s) symbol=%s", idx, total_to_send, symbol)
+    except Exception as e:
+      failed.append({"symbol": symbol, "error": str(e)})
+      logger.exception(
+        "[NOTIFY] failed (%s/%s) symbol=%s err=%s",
+        idx,
+        total_to_send,
+        symbol,
+        e,
+      )
+      continue
+
     sent.append(
       {
         "message_id": email_data.get("id"),
@@ -406,6 +435,9 @@ def send_digest_telegram(
         "digest_file": str(digest_path),
       }
 
+    if idx < total_to_send:
+      time.sleep(0.5)
+
   if deduplicate:
     merged_items = dict(sent_items)
     merged_items.update(new_state_items)
@@ -419,11 +451,13 @@ def send_digest_telegram(
     )
 
   return {
-    "ok": True,
+    "ok": len(failed) == 0,
     "dry_run": False,
     "strategy_id": strategy_id,
     "digest_file": str(digest_path),
     "message_count": len(sent),
+    "failed_count": len(failed),
+    "failed": failed,
     "sent": sent,
     "deduplicate": deduplicate,
     "include_empty_summary": include_empty_summary,
@@ -704,10 +738,10 @@ def _push_queue_to_telegram(config: WorkflowConfig):
     manual_count = sum(1 for s in signals if s.get("action") == "") + sum(
       1 for s in signals if s.get("action") == "manual_review"
     )
-    # Send signals in chunks of up to 10. Keep header/counts in each message.
     total = len(signals)
     chunk_size = 10
-    for start in range(0, total, chunk_size):
+    total_chunks = (total + chunk_size - 1) // chunk_size
+    for chunk_idx, start in enumerate(range(0, total, chunk_size), start=1):
       chunk = signals[start : start + chunk_size]
       lines = [
         f"📋 今日交易队列 ({queue.get('generated_at', '')[:10]})",
@@ -723,9 +757,20 @@ def _push_queue_to_telegram(config: WorkflowConfig):
           f"{action_emoji} {sig.get('symbol', 'N/A')} {sig.get('action', 'N/A')} {sig.get('strategy', '')} {sig.get('period', '')} {sig.get('event_time', '')}"
         )
       msg = "📋 交易队列生成完成\n" + "\n".join(lines)
-      send_email("缠论交易队列生成完成", msg)
-      send_discord_message(msg)
-    logger.info("[QUEUE-PUSH] telegram推送成功")
+      try:
+        send_email("缠论交易队列生成完成", msg)
+        send_discord_message(msg)
+        logger.info("[QUEUE-PUSH] chunk (%s/%s) 推送成功", chunk_idx, total_chunks)
+      except Exception as chunk_err:
+        logger.exception(
+          "[QUEUE-PUSH] chunk (%s/%s) 推送异常: %s",
+          chunk_idx,
+          total_chunks,
+          chunk_err,
+        )
+      if chunk_idx < total_chunks:
+        time.sleep(0.5)
+    logger.info("[QUEUE-PUSH] telegram推送完成")
   except Exception as e:
     logger.exception("[QUEUE-PUSH] telegram推送异常: %s", e)
 
@@ -789,7 +834,6 @@ def generate_queue_step(config: WorkflowConfig):
     from trade_system.queue.writer import write_queue_from_multiple_digests
 
     base_dir = Path(__file__).resolve().parent
-    # 搜索各策略目录下的results文件夹
     strategy_dirs = [
       base_dir / "user_strategy_v5_macdtd" / "results",
       base_dir / "user_strategy_v7_bi" / "results",
@@ -805,7 +849,6 @@ def generate_queue_step(config: WorkflowConfig):
       logger.info(
         "[QUEUE] wrote queue from %s digest files output=%s", len(digest_files), out
       )
-      # Push queue summary to telegram
       if config.notify_enabled:
         _push_queue_to_telegram(config)
     else:
@@ -1135,6 +1178,7 @@ def build_config(args: argparse.Namespace) -> WorkflowConfig:
     retry_delay_hours=args.retry_delay_hours,
     retry_max_attempts=args.retry_max_attempts,
     skip_backtest=args.skip_backtest,
+    notify_aggregate=args.notify_aggregate,
   )
 
 
@@ -1313,3 +1357,4 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
+
