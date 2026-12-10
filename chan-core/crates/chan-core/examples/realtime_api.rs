@@ -6,10 +6,15 @@
 //!     -> 窗口收盘后 `ChanEngine::push_bar`
 //!     -> 把笔 / 中枢 / 买卖点快照推给浏览器
 //!
-//! 引擎暖机：
-//!   1. 调用离线 `/api/chan/analyze` 拿到全量 3m `raw_kline_list`，按顺序灌入引擎；
-//!   2. 若离线数据落后于当前时间，再用 TwelveData REST 1min 补洞并本地重采样成 3m，
-//!      保证图表已有 K 线与实时引擎在接缝处一致。
+//! 数据来源（按时间顺序拼接后喂给引擎）：
+//!   ① DB `kline` 表的离线 3m 历史（次日北京时间 8 点后才更新，盘中没有当天数据）；
+//!   ② TwelveData REST 1min -> 本地重采样 3m：
+//!        - 暖机时补当天已走完的 bar，并用当前未收盘窗口已有的 1m 初始化 `FormingWindow`；
+//!        - WS 重连 / 运行中发现缺口时再补（`SymbolState::apply_backfill`）；
+//!   ③ TwelveData WS tick -> 本地聚合 3m（近似实时）。
+//!
+//! 引擎只能追加（push_bar），所以 bar 推入前必须保证前面没有缺口：
+//! 发现缺口时，已收盘的窗口先放进 `held`，REST 补洞完成后再按序释放。
 //!
 //! 该服务与 `/api/chan/analyze` 共用同一份 `ChanConfig`（`chan_core::analyze_config`），
 //! 因此同一批 K 线在离线和实时两条路径下的笔 / 中枢 / 买卖点完全一致。
@@ -35,7 +40,7 @@ use chan_core::{
     domain::Element,
     BarData, ChanEngine,
 };
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc, Weekday};
 use chrono_tz::America::New_York;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -71,6 +76,10 @@ const RTH_CLOSE_MINUTE: i64 = 16 * 60;
 /// 窗口收盘后额外等待的宽限时间：TwelveData tick 本身有几十秒延迟，
 /// 留出足够时间让最后一批 tick 到达后再确认 bar。
 const CLOSE_GRACE_MS: i64 = 90_000;
+/// 补洞最多尝试次数（REST 1m 有延迟，缺口窗口可能暂时还拿不到）；用完后强制放行，宁可有洞也不卡死。
+const MAX_BACKFILL_ATTEMPTS: u32 = 4;
+/// 两次补洞重试的间隔。
+const BACKFILL_RETRY_MS: i64 = 20_000;
 /// TwelveData 官方 WS 地址。
 const TWELVEDATA_WS: &str = "wss://ws.twelvedata.com/v1/quotes/price";
 /// TwelveData REST 基地址。
@@ -230,6 +239,8 @@ enum Cmd {
         price: f64,
         ts_ms: i64,
     },
+    /// TwelveData WS（重）连成功：断线期间可能丢 tick，需要用 REST 重新对账。
+    Resync,
 }
 
 enum SubCmd {
@@ -256,6 +267,10 @@ struct SymbolState {
     window: Option<FormingWindow>,
     version: u64,
     subscribers: BTreeMap<u64, mpsc::UnboundedSender<String>>,
+    /// 已收盘但前面存在缺口、等待 REST 补洞的窗口（按时间升序）。
+    held: Vec<FormingWindow>,
+    backfill_attempts: u32,
+    backfill_next_try_ms: i64,
 }
 
 impl SymbolState {
@@ -280,6 +295,9 @@ impl SymbolState {
             window: None,
             version: 1,
             subscribers: BTreeMap::new(),
+            held: Vec::new(),
+            backfill_attempts: 0,
+            backfill_next_try_ms: 0,
         })
     }
 
@@ -360,28 +378,140 @@ impl SymbolState {
         self.commit(window)
     }
 
+    /// 一个 3m 窗口收盘。若它前面存在缺口，先暂存到 `held`，等 REST 补洞后再按序提交。
     fn commit(&mut self, window: FormingWindow) -> bool {
+        if matches!(self.last_bar_time, Some(last) if window.start_ms <= last) {
+            eprintln!(
+                "[realtime] commit rejected: already confirmed start_ms={} symbol={}",
+                window.start_ms, self.symbol
+            );
+            return false;
+        }
+        if !self.held.is_empty() || gap_before(self.last_bar_time, window.start_ms) {
+            eprintln!(
+                "[realtime] gap before {} (last={}), hold window and backfill symbol={}",
+                et_time_string(window.start_ms),
+                self.last_bar_time.map(et_time_string).unwrap_or_default(),
+                self.symbol
+            );
+            if self.held.is_empty() {
+                self.backfill_attempts = 0;
+                self.backfill_next_try_ms = 0;
+            }
+            if !self.held.iter().any(|held| held.start_ms == window.start_ms) {
+                self.held.push(window);
+            }
+            return false;
+        }
+        self.commit_unchecked(window_to_bar(window))
+    }
+
+    /// 是否有等待补洞的窗口，且已到重试时间。
+    fn needs_backfill(&self, now_ms: i64) -> bool {
+        !self.held.is_empty() && now_ms >= self.backfill_next_try_ms
+    }
+
+    /// 把 REST 1m（已按时间升序或乱序均可）重采样成 3m，补进引擎：
+    ///   - 已收盘且“结算”完成（end + CLOSE_GRACE_MS <= now）的窗口：直接提交（带真实成交量）；
+    ///   - `seed_forming` 为真时，把当前未收盘窗口已有的 1m 合并进 `FormingWindow`，
+    ///     解决“中途接入 / 断线重连后第一根 bar 残缺”的问题。
+    /// 返回提交的 bar 数。
+    fn apply_backfill(&mut self, rest_1m: &[Bar], now_ms: i64, seed_forming: bool) -> usize {
+        let mut committed = 0;
+        for agg in resample_1m_to_3m(rest_1m) {
+            if matches!(self.last_bar_time, Some(last) if agg.start_ms <= last) {
+                continue;
+            }
+            let end_ms = agg.start_ms + BAR_MS;
+            if end_ms + CLOSE_GRACE_MS <= now_ms {
+                let bar = Bar {
+                    time_ms: agg.start_ms,
+                    open: agg.open,
+                    high: agg.high,
+                    low: agg.low,
+                    close: agg.close,
+                    volume: agg.volume,
+                };
+                if self.commit_unchecked(bar) {
+                    committed += 1;
+                }
+            } else if seed_forming && agg.start_ms <= now_ms && now_ms < end_ms {
+                self.merge_forming(&agg);
+            }
+            // end <= now < end + GRACE 的窗口：REST 可能还缺最后一分钟，这里不提交；
+            // 后面的窗口收盘时 `gap_before` 会发现缺口，再来补。
+        }
+        committed
+    }
+
+    /// 把 REST 里当前窗口已有的 1m 合并进形成中的窗口。
+    fn merge_forming(&mut self, agg: &Agg3m) {
+        match self.window.as_mut() {
+            None => {
+                self.window = Some(FormingWindow {
+                    start_ms: agg.start_ms,
+                    open: agg.open,
+                    high: agg.high,
+                    low: agg.low,
+                    close: agg.close,
+                });
+            }
+            Some(window) if window.start_ms == agg.start_ms => {
+                // REST 含窗口第一分钟，则它的 open 才是真正的开盘价。
+                if agg.first_minute_ms == agg.start_ms {
+                    window.open = agg.open;
+                }
+                window.high = window.high.max(agg.high);
+                window.low = window.low.min(agg.low);
+                // close 保留 tick 的最新价。
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// 按序释放 `held`：已被 REST 提交的丢弃；缺口已补上的提交；
+    /// `force` 为真时（重试用尽）即使仍有缺口也强制提交。
+    fn release_held(&mut self, force: bool) -> usize {
+        let mut released = 0;
+        while let Some(&window) = self.held.first() {
+            if matches!(self.last_bar_time, Some(last) if window.start_ms <= last) {
+                self.held.remove(0);
+                continue;
+            }
+            let gap = gap_before(self.last_bar_time, window.start_ms);
+            if gap && !force {
+                break;
+            }
+            self.held.remove(0);
+            if gap {
+                eprintln!(
+                    "[realtime] WARN: backfill exhausted, committing {} with a gap symbol={}",
+                    et_time_string(window.start_ms),
+                    self.symbol
+                );
+            }
+            if self.commit_unchecked(window_to_bar(window)) {
+                released += 1;
+            }
+        }
+        released
+    }
+
+    /// 直接把 bar 推入引擎（不检查缺口）。
+    fn commit_unchecked(&mut self, bar: Bar) -> bool {
         eprintln!(
             "[realtime] commit start_ms={} symbol={}",
-            window.start_ms, self.symbol
+            bar.time_ms, self.symbol
         );
         if let Some(last) = self.last_bar_time {
-            if window.start_ms <= last {
+            if bar.time_ms <= last {
                 eprintln!(
                     "[realtime] commit rejected: already confirmed start_ms={} last={}",
-                    window.start_ms, last
+                    bar.time_ms, last
                 );
                 return false;
             }
         }
-        let bar = Bar {
-            time_ms: window.start_ms,
-            open: window.open,
-            high: window.high,
-            low: window.low,
-            close: window.close,
-            volume: 0.0,
-        };
         let Some(dt) = DateTime::<Utc>::from_timestamp_millis(bar.time_ms) else {
             eprintln!(
                 "[realtime] skip bar with invalid timestamp symbol={} time={}",
@@ -486,6 +616,106 @@ struct NextSubscribe {
 }
 
 // ---------------------------------------------------------------------------
+// 补洞用的纯函数：1m -> 3m 重采样、缺口判断
+// ---------------------------------------------------------------------------
+
+// >>> backfill-helpers-begin (单元测试通过 include! 抽取这一段，保持标记不变)
+
+/// 由若干根 1m 聚合出的 3m 窗口。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Agg3m {
+    start_ms: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    /// 窗口内最早一根 1m 的起始时间；等于 `start_ms` 才说明 `open` 是真正的开盘价。
+    first_minute_ms: i64,
+}
+
+/// 把 1m bar 重采样成 3m 窗口（窗口标签 = 起始时间，仅保留 RTH 内的分钟）。
+/// open=最早一分钟的 open，high/low=极值，close=最晚一分钟的 close，volume=求和。
+fn resample_1m_to_3m(rows: &[Bar]) -> Vec<Agg3m> {
+    let mut sorted: Vec<Bar> = rows.iter().copied().filter(|bar| in_rth(bar.time_ms)).collect();
+    sorted.sort_by_key(|bar| bar.time_ms);
+    sorted.dedup_by_key(|bar| bar.time_ms);
+
+    let mut out: Vec<Agg3m> = Vec::new();
+    for bar in sorted {
+        let start_ms = bar.time_ms - bar.time_ms.rem_euclid(BAR_MS);
+        match out.last_mut() {
+            Some(agg) if agg.start_ms == start_ms => {
+                agg.high = agg.high.max(bar.high);
+                agg.low = agg.low.min(bar.low);
+                agg.close = bar.close;
+                agg.volume += bar.volume;
+            }
+            _ => out.push(Agg3m {
+                start_ms,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+                first_minute_ms: bar.time_ms,
+            }),
+        }
+    }
+    out
+}
+
+/// 毫秒时间戳对应的美东日期。
+fn et_date_of(ms: i64) -> Option<NaiveDate> {
+    Some(DateTime::<Utc>::from_timestamp_millis(ms)?.with_timezone(&New_York).date_naive())
+}
+
+/// REST 补洞要取的交易日（美东日期）：只取“今天”，且已过 09:30、是工作日才有意义。
+/// 盘前 / 周末返回 None（没有当天盘中数据可补）；节假日会拿到空数据或错误，由调用方记日志。
+fn rest_session_date(now_ms: i64) -> Option<NaiveDate> {
+    let et = DateTime::<Utc>::from_timestamp_millis(now_ms)?.with_timezone(&New_York);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    if i64::from(et.hour()) * 60 + i64::from(et.minute()) < RTH_OPEN_MINUTE {
+        return None;
+    }
+    Some(et.date_naive())
+}
+
+/// 是否属于 `date` 这个美东交易日的 RTH（09:30–16:00）分钟。
+fn is_session_minute(ms: i64, date: NaiveDate) -> bool {
+    in_rth(ms) && et_date_of(ms) == Some(date)
+}
+
+/// 窗口 `start_ms` 前面是否缺了同一交易日内的 bar。
+/// RTH 内窗口是连续的（09:30, 09:33 … 15:57），所以只要不是当日第一个窗口，
+/// 前一个窗口 `start_ms - BAR_MS` 就必须已经提交过。
+/// 当日第一个窗口（09:30）前面没有同日窗口，不算缺口；跨日缺失交给暖机阶段补。
+fn gap_before(last_bar_time: Option<i64>, start_ms: i64) -> bool {
+    let Some(last) = last_bar_time else {
+        return false;
+    };
+    if et_minute_of_day(start_ms) == Some(RTH_OPEN_MINUTE) {
+        return false;
+    }
+    last < start_ms - BAR_MS
+}
+
+fn window_to_bar(window: FormingWindow) -> Bar {
+    Bar {
+        time_ms: window.start_ms,
+        open: window.open,
+        high: window.high,
+        low: window.low,
+        close: window.close,
+        volume: 0.0, // tick 只有价格，没有成交量
+    }
+}
+
+// <<< backfill-helpers-end
+
+// ---------------------------------------------------------------------------
 // 暖机：离线全量 + REST 补洞
 // ---------------------------------------------------------------------------
 
@@ -511,11 +741,6 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
         last_offline.map(|t| et_time_string(t)).unwrap_or_default()
     );
 
-    // 不再通过 TwelveData REST 补全 gap：
-    // 1. TwelveData REST 1m 本身有延迟，不如直接用 DB 已重采好的 3m
-    // 2. WebSocket tick 会实时更新 3m bar（通过 on_tick）
-    // 3. warm_up 后，WebSocket 连接会自动订阅并接收 tick，驱动 3m bar 更新
-
     bars.sort_by_key(|bar| bar.time_ms);
     bars.dedup_by_key(|bar| bar.time_ms);
 
@@ -525,7 +750,63 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
         bars.last().map(|bar| et_time_string(bar.time_ms)).unwrap_or_default()
     );
 
-    SymbolState::new(symbol.to_string(), bars)
+    let mut state = SymbolState::new(symbol.to_string(), bars)?;
+
+    // DB 是离线表（次日北京时间 8 点后才更新），盘中没有当天数据。
+    // 用 REST 1m 重采样成 3m，补上 DB 最后一根之后所有已走完的窗口，
+    // 并用当前未收盘窗口已有的 1m 初始化 FormingWindow，让 tick 接着往下更新。
+    let now_ms = Utc::now().timestamp_millis();
+    if !config.gapfill || config.twelvedata_key.is_empty() {
+        println!("[warmup] REST backfill disabled (gapfill off or TWELVEDATA_APIKEY empty)");
+    } else if let Some(session_date) = rest_session_date(now_ms) {
+        match fetch_rest_1m(&config.http, &config.twelvedata_key, symbol, session_date).await {
+            Ok(rest) => {
+                let filled = state.apply_backfill(&rest, now_ms, true);
+                println!(
+                    "[warmup] REST backfill symbol={symbol} filled={filled} forming={:?} last={}",
+                    state.window.map(|window| et_time_string(window.start_ms)),
+                    state.last_bar_time.map(et_time_string).unwrap_or_default()
+                );
+            }
+            Err(error) => {
+                eprintln!("[warmup] REST backfill failed symbol={symbol}: {error:#}");
+            }
+        }
+    } else {
+        println!("[warmup] REST backfill skipped: not a weekday session or before 09:30 ET");
+    }
+
+    Ok(state)
+}
+
+/// 补洞一轮：拉 REST 1m -> 重采样 -> 提交缺口窗口 -> 释放 `held`。
+/// 返回提交到引擎的 bar 数（>0 时调用方需要 broadcast）。
+async fn backfill_cycle(config: &Config, state: &mut SymbolState, seed_forming: bool) -> usize {
+    if !config.gapfill || config.twelvedata_key.is_empty() {
+        return state.release_held(true);
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let Some(session_date) = rest_session_date(now_ms) else {
+        // 盘前 / 周末没有当天盘中数据可补；held 里的窗口直接放行。
+        return state.release_held(true);
+    };
+    state.backfill_attempts += 1;
+    let committed = match fetch_rest_1m(&config.http, &config.twelvedata_key, &state.symbol, session_date).await {
+        Ok(rest) => state.apply_backfill(&rest, now_ms, seed_forming),
+        Err(error) => {
+            eprintln!(
+                "[backfill] REST failed symbol={} attempt={}: {error:#}",
+                state.symbol, state.backfill_attempts
+            );
+            0
+        }
+    };
+    let force = state.backfill_attempts >= MAX_BACKFILL_ATTEMPTS;
+    let released = state.release_held(force);
+    if !state.held.is_empty() {
+        state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
+    }
+    committed + released
 }
 
 async fn fetch_offline_bars(
@@ -673,17 +954,26 @@ async fn connect_db(database_url: &str) -> anyhow::Result<Client> {
     Ok(client)
 }
 
+/// 取 `session_date`（美东交易日）盘中 09:30–16:00 的 1m K 线，不含盘前 / 盘后 / 夜盘。
+/// 三道保险：prepost=false；start_date/end_date 限定当天 09:30–15:59（美东，随 timezone 解释）；
+/// 返回后再按「美东日期 + RTH」过滤一遍。
 async fn fetch_rest_1m(
     http: &reqwest::Client,
     api_key: &str,
     symbol: &str,
+    session_date: NaiveDate,
 ) -> anyhow::Result<Vec<Bar>> {
-    println!("[twelvedata] fetching 1m data for symbol={symbol}");
+    println!("[twelvedata] fetching 1m data for symbol={symbol} session={session_date}");
+    let start_date = format!("{}T09:30:00", session_date.format("%Y-%m-%d"));
+    let end_date = format!("{}T15:59:00", session_date.format("%Y-%m-%d"));
     let response = http
         .get(format!("{TWELVEDATA_REST}/time_series"))
         .query(&[
             ("symbol", symbol),
             ("interval", "1min"),
+            ("start_date", start_date.as_str()),
+            ("end_date", end_date.as_str()),
+            ("prepost", "false"),
             ("outputsize", "5000"),
             ("timezone", "America/New_York"),
             ("format", "JSON"),
@@ -729,6 +1019,9 @@ async fn fetch_rest_1m(
         let Some(time_ms) = parse_et_time_string(datetime) else {
             continue;
         };
+        if !is_session_minute(time_ms, session_date) {
+            continue;
+        }
         bars.push(Bar {
             time_ms,
             open,
@@ -739,7 +1032,7 @@ async fn fetch_rest_1m(
         });
     }
     bars.sort_by_key(|bar| bar.time_ms);
-    println!("[twelvedata] 1m bars={}", bars.len());
+    println!("[twelvedata] 1m bars={} (RTH only, session={session_date})", bars.len());
     Ok(bars)
 }
 
@@ -1127,8 +1420,21 @@ async fn actor_main(
                             symbol, price, ts_ms
                         );
                         if let Some(state) = symbols.get_mut(&symbol) {
-                            if state.on_tick(price, ts_ms) {
-                                eprintln!("[realtime] tick produced new bar, broadcasting symbol={}", symbol);
+                            let mut changed = state.on_tick(price, ts_ms);
+                            if state.needs_backfill(Utc::now().timestamp_millis()) {
+                                changed |= backfill_cycle(&config, state, false).await > 0;
+                            }
+                            if changed {
+                                eprintln!("[realtime] new bar(s) committed, broadcasting symbol={}", symbol);
+                                broadcast(state);
+                            }
+                        }
+                    }
+                    Cmd::Resync => {
+                        // WS 断线期间可能丢 tick：用 REST 补已走完的窗口，并合并当前窗口的缺失部分。
+                        for state in symbols.values_mut() {
+                            state.backfill_attempts = 0;
+                            if backfill_cycle(&config, state, true).await > 0 {
                                 broadcast(state);
                             }
                         }
@@ -1138,7 +1444,11 @@ async fn actor_main(
             _ = ticker.tick() => {
                 let now_ms = Utc::now().timestamp_millis();
                 for state in symbols.values_mut() {
-                    if state.flush_stale(now_ms) {
+                    let mut changed = state.flush_stale(now_ms);
+                    if state.needs_backfill(now_ms) {
+                        changed |= backfill_cycle(&config, state, false).await > 0;
+                    }
+                    if changed {
                         broadcast(state);
                     }
                 }
@@ -1179,6 +1489,8 @@ async fn twelvedata_supervisor(
         };
         eprintln!("[twelvedata] connected");
         backoff_secs = 1;
+        // 每次（重）连都让 actor 用 REST 对账一次；首次连接时还没有 symbol，是空操作。
+        let _ = cmd_tx.send(Cmd::Resync);
 
         let (mut sink, mut stream) = socket.split();
 
