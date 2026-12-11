@@ -296,6 +296,11 @@ impl WsSlots {
         }
     }
 
+    /// 释放 symbol 占用的名额（空闲超时或被踢掉时调用）。
+    fn remove(&mut self, symbol: &str) {
+        self.order.retain(|s| s != symbol);
+    }
+
     /// 为 `symbol` 申请名额；`in_use(s)` 返回 s 当前是否有浏览器在看（正在看的不能踢）。
     fn request(&mut self, symbol: &str, in_use: impl Fn(&str) -> bool) -> SlotDecision {
         if self.order.iter().any(|s| s == symbol) {
@@ -317,6 +322,11 @@ impl WsSlots {
     }
 }
 
+/// 是否已空闲超时：没有浏览器在看，且自最后一个浏览器离开起已超过 `idle_ms`（`idle_ms <= 0` 表示不超时）。
+fn idle_expired(idle_since_ms: Option<i64>, subscribers: usize, now_ms: i64, idle_ms: i64) -> bool {
+    idle_ms > 0 && subscribers == 0 && matches!(idle_since_ms, Some(since) if now_ms - since >= idle_ms)
+}
+
 // <<< ws-slots-end
 
 struct Config {
@@ -327,6 +337,8 @@ struct Config {
     database_url: String,
     /// TwelveData WS 同时订阅的 symbol 上限（Basic 套餐为 8），超出时按 LRU 踢掉最久没人看的。
     max_ws_symbols: usize,
+    /// 最后一个浏览器离开后，空闲多久自动取消 TwelveData 订阅并释放内存状态（毫秒，0 = 不自动释放）。
+    idle_unsubscribe_ms: i64,
 }
 
 /// 单个 symbol 的实时引擎状态。
@@ -344,6 +356,8 @@ struct SymbolState {
     held: Vec<FormingWindow>,
     backfill_attempts: u32,
     backfill_next_try_ms: i64,
+    /// 最后一个浏览器离开的时间（毫秒）；有浏览器在看时为 None。
+    idle_since_ms: Option<i64>,
 }
 
 impl SymbolState {
@@ -371,6 +385,7 @@ impl SymbolState {
             held: Vec::new(),
             backfill_attempts: 0,
             backfill_next_try_ms: 0,
+            idle_since_ms: None,
         })
     }
 
@@ -1495,6 +1510,7 @@ async fn actor_main(
                         let Some(state) = symbols.get_mut(&symbol) else { continue };
                         let first_subscriber = state.subscribers.is_empty();
                         state.subscribers.insert(id, sink.clone());
+                        state.idle_since_ms = None;
                         subscriber_symbol.insert(id, symbol.clone());
                         if first_subscriber {
                             let _ = sub_tx.send(SubCmd::Add(symbol.clone()));
@@ -1514,6 +1530,9 @@ async fn actor_main(
                                 // 浏览器离开时不立刻取消 TwelveData 订阅（避免来回切换时重复暖机）；
                                 // 只记录“最近使用”，名额满时才按 LRU 踢掉最久没人看的 symbol。
                                 ws_slots.touch(&symbol);
+                                if state.subscribers.is_empty() {
+                                    state.idle_since_ms = Some(Utc::now().timestamp_millis());
+                                }
                                 println!(
                                     "[realtime] subscriber removed id={id} symbol={symbol} subscribers={}",
                                     state.subscribers.len()
@@ -1558,6 +1577,23 @@ async fn actor_main(
                     if changed {
                         broadcast(state);
                     }
+                }
+                // 空闲超时：最后一个浏览器离开超过 REALTIME_IDLE_MINUTES 后，取消订阅并释放状态。
+                let expired: Vec<String> = symbols
+                    .iter()
+                    .filter(|(_, state)| {
+                        idle_expired(state.idle_since_ms, state.subscribers.len(), now_ms, config.idle_unsubscribe_ms)
+                    })
+                    .map(|(symbol, _)| symbol.clone())
+                    .collect();
+                for symbol in expired {
+                    println!(
+                        "[realtime] idle for {} min, unsubscribe and release symbol={symbol}",
+                        config.idle_unsubscribe_ms / 60_000
+                    );
+                    let _ = sub_tx.send(SubCmd::Remove(symbol.clone()));
+                    ws_slots.remove(&symbol);
+                    symbols.remove(&symbol);
                 }
             }
             else => break,
@@ -1847,6 +1883,13 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value >= 1)
         .unwrap_or(8);
+    // 空闲多少分钟后自动取消订阅（默认 30，0 = 不自动取消）。配置在 /etc/default/chan-realtime.env。
+    let idle_unsubscribe_ms = env::var("REALTIME_IDLE_MINUTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(30)
+        * 60_000;
     let debug = env::var("REALTIME_DEBUG")
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
@@ -1867,6 +1910,7 @@ async fn main() -> anyhow::Result<()> {
         gapfill,
         database_url,
         max_ws_symbols,
+        idle_unsubscribe_ms,
     });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
