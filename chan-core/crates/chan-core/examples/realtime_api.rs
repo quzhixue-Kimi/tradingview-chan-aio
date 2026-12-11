@@ -261,12 +261,72 @@ enum SubCmd {
     Remove(String),
 }
 
+// >>> ws-slots-begin (单元测试通过 include! 抽取这一段，保持标记不变)
+
+/// 申请一个 TwelveData WS 订阅名额的结果。
+#[derive(Debug, Clone, PartialEq)]
+enum SlotDecision {
+    /// 该 symbol 已经占着名额。
+    Held,
+    /// 还有空位，直接订阅。
+    Granted,
+    /// 名额已满：先取消订阅 `victim`（最久没人看的），再订阅新的。
+    GrantedAfterEvicting(String),
+    /// 名额已满且每个 symbol 都有浏览器在看，无法订阅。
+    Full,
+}
+
+/// TwelveData WS 的订阅名额（LRU）。Basic 套餐同时最多 8 个 symbol，每个占 1 个 WS credit。
+/// `order` 按“最近一次被使用的时间”从旧到新排列。
+struct WsSlots {
+    order: Vec<String>,
+    cap: usize,
+}
+
+impl WsSlots {
+    fn new(cap: usize) -> Self {
+        Self { order: Vec::new(), cap: cap.max(1) }
+    }
+
+    /// 标记 symbol 刚被使用过（有浏览器进入或离开时调用）。
+    fn touch(&mut self, symbol: &str) {
+        if let Some(pos) = self.order.iter().position(|s| s == symbol) {
+            let held = self.order.remove(pos);
+            self.order.push(held);
+        }
+    }
+
+    /// 为 `symbol` 申请名额；`in_use(s)` 返回 s 当前是否有浏览器在看（正在看的不能踢）。
+    fn request(&mut self, symbol: &str, in_use: impl Fn(&str) -> bool) -> SlotDecision {
+        if self.order.iter().any(|s| s == symbol) {
+            self.touch(symbol);
+            return SlotDecision::Held;
+        }
+        if self.order.len() < self.cap {
+            self.order.push(symbol.to_string());
+            return SlotDecision::Granted;
+        }
+        match self.order.iter().position(|s| !in_use(s)) {
+            Some(pos) => {
+                let victim = self.order.remove(pos);
+                self.order.push(symbol.to_string());
+                SlotDecision::GrantedAfterEvicting(victim)
+            }
+            None => SlotDecision::Full,
+        }
+    }
+}
+
+// <<< ws-slots-end
+
 struct Config {
     analyze_url: String,
     twelvedata_key: String,
     http: reqwest::Client,
     gapfill: bool,
     database_url: String,
+    /// TwelveData WS 同时订阅的 symbol 上限（Basic 套餐为 8），超出时按 LRU 踢掉最久没人看的。
+    max_ws_symbols: usize,
 }
 
 /// 单个 symbol 的实时引擎状态。
@@ -1378,6 +1438,7 @@ async fn actor_main(
 ) {
     let mut symbols: HashMap<String, SymbolState> = HashMap::new();
     let mut subscriber_symbol: HashMap<u64, String> = HashMap::new();
+    let mut ws_slots = WsSlots::new(config.max_ws_symbols);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -1395,6 +1456,38 @@ async fn actor_main(
                                 Err(error) => {
                                     eprintln!("[realtime] warmup failed symbol={symbol}: {error:#}");
                                     let _ = sink.send(error_payload(&format!("warmup failed: {error:#}")));
+                                    continue;
+                                }
+                            }
+                        }
+                        // TwelveData WS 名额（LRU）：该 symbol 第一次有人看时才需要申请。
+                        // 名额已满则先取消订阅“最久没人看”的 symbol 并释放其状态，再订阅新的。
+                        if symbols.get(&symbol).map_or(false, |state| state.subscribers.is_empty()) {
+                            let decision = ws_slots.request(&symbol, |held| {
+                                symbols.get(held).map_or(false, |state| !state.subscribers.is_empty())
+                            });
+                            match decision {
+                                SlotDecision::Held | SlotDecision::Granted => {}
+                                SlotDecision::GrantedAfterEvicting(victim) => {
+                                    println!(
+                                        "[realtime] ws slots full ({}), evict idle symbol={victim} for symbol={symbol}",
+                                        config.max_ws_symbols
+                                    );
+                                    let _ = sub_tx.send(SubCmd::Remove(victim.clone()));
+                                    symbols.remove(&victim);
+                                }
+                                SlotDecision::Full => {
+                                    eprintln!(
+                                        "[realtime] WARN: ws slots full ({}) and all in use; symbol={symbol} is snapshot-only (no realtime ticks)",
+                                        config.max_ws_symbols
+                                    );
+                                    // 只发一次历史快照，不订阅、不登记订阅者，也不保留状态（下次再看会重新暖机）。
+                                    if let Some(state) = symbols.get(&symbol) {
+                                        if let Ok(payload) = serde_json::to_string(&make_result(state, "3m")) {
+                                            let _ = sink.send(payload);
+                                        }
+                                    }
+                                    symbols.remove(&symbol);
                                     continue;
                                 }
                             }
@@ -1418,8 +1511,9 @@ async fn actor_main(
                         if let Some(symbol) = subscriber_symbol.remove(&id) {
                             if let Some(state) = symbols.get_mut(&symbol) {
                                 state.subscribers.remove(&id);
-                                // 不再自动取消 TwelveData 订阅，保持 WS 连接持续接收 tick
-                                // 移除自动 unsubscribe，避免浏览器重连时重新 warmup
+                                // 浏览器离开时不立刻取消 TwelveData 订阅（避免来回切换时重复暖机）；
+                                // 只记录“最近使用”，名额满时才按 LRU 踢掉最久没人看的 symbol。
+                                ws_slots.touch(&symbol);
                                 println!(
                                     "[realtime] subscriber removed id={id} symbol={symbol} subscribers={}",
                                     state.subscribers.len()
@@ -1652,7 +1746,7 @@ where
     S: futures_util::Sink<ClientMessage> + Unpin,
     <S as futures_util::Sink<ClientMessage>>::Error: std::fmt::Debug,
 {
-    let payload = json!({"type":"unsubscribe","symbol":symbol}).to_string();
+    let payload = json!({"action":"unsubscribe","params":{"symbols":symbol}}).to_string();
     if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
         eprintln!("[twelvedata] unsubscribe send failed symbol={symbol}: {error:?}");
     } else {
@@ -1748,6 +1842,11 @@ async fn main() -> anyhow::Result<()> {
     let gapfill = env::var("REALTIME_GAPFILL")
         .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
+    let max_ws_symbols = env::var("TWELVEDATA_MAX_SYMBOLS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(8);
     let debug = env::var("REALTIME_DEBUG")
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
@@ -1767,6 +1866,7 @@ async fn main() -> anyhow::Result<()> {
         http,
         gapfill,
         database_url,
+        max_ws_symbols,
     });
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
