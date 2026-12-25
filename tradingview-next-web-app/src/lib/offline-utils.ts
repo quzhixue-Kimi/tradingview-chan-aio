@@ -127,6 +127,8 @@ export function parseTimeToUnix(timeStr: string): number {
 
 export function mapLevelToResolution(level: string): string {
   const map: Record<string, string> = {
+    "1M": "1",
+    "5M": "5",
     "1D": "D",
     "4H": "240",
     "2H": "120",
@@ -139,6 +141,8 @@ export function mapLevelToResolution(level: string): string {
 
 export function mapResolutionToLevel(resolution: string): string {
   const map: Record<string, string> = {
+    "1": "1M",
+    "5": "5M",
     D: "1D",
     "1D": "1D",
     "240": "4H",

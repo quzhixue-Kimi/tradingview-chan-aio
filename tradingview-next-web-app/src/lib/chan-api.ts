@@ -1,7 +1,7 @@
 /**
  * Chan Theory backend API client.
  *
- * Only 15M / 30M / 1H resolutions have data on the offline backend.
+ * Supported resolutions are fetched from the Chan backend APIs.
  * Callers should always check `isChanSupportedResolution()` before calling
  * any fetch function.
  */
@@ -87,7 +87,7 @@ export type PivotSrResult = {
 /**
  * Resolutions supported for Chan analyze and Pivot S/R API requests.
  */
-export const CHAN_SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60", "120", "240", "1D"] as const;
+export const CHAN_SUPPORTED_RESOLUTIONS = ["1", "3", "5", "15", "30", "60", "120", "240", "1D"] as const;
 
 export type ChanSupportedResolution =
   (typeof CHAN_SUPPORTED_RESOLUTIONS)[number];
@@ -101,7 +101,9 @@ export function isChanSupportedResolution(
 }
 
 const RESOLUTION_TO_LEVEL: Record<ChanSupportedResolution, string> = {
+  "1": "1M",
   "3": "3M",
+  "5": "5M",
   "15": "15M",
   "30": "30M",
   "60": "1H",

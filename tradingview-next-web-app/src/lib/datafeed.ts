@@ -3,18 +3,20 @@ import { parseTimeToUnixMs } from "./offline-utils";
 import { fetchChanAnalyze } from "./chan-api";
 import { fetchTvHistory, subscribeTvBars, unsubscribeTvBars } from "./tv-ws-feed";
 
-// Approximate real-time resolutions use the shared TV WebSocket feed.
-export const SUPPORTED_RESOLUTIONS = ["3", "15", "30", "60", "120", "240", "1D"] as const;
+// Only 3m uses the approximate real-time TV WebSocket feed.
+export const SUPPORTED_RESOLUTIONS = ["1", "3", "5", "15", "30", "60", "120", "240", "1D"] as const;
 
 export type SupportedResolution = (typeof SUPPORTED_RESOLUTIONS)[number];
 
-// Resolutions served by tv-ws-server.
-export const TV_FEED_RESOLUTIONS = SUPPORTED_RESOLUTIONS;
+// Keep the TV WebSocket feed limited to 3m; all other intervals use Chan API data.
+export const TV_FEED_RESOLUTIONS = ["3"] as const satisfies readonly SupportedResolution[];
 
 export type TvFeedResolution = (typeof TV_FEED_RESOLUTIONS)[number];
 
 export const RESOLUTION_LABELS: Record<SupportedResolution, string> = {
+  "1": "1m",
   "3": "3m",
+  "5": "5m",
   "15": "15m",
   "30": "30m",
   "60": "1H",
@@ -202,7 +204,7 @@ function makeSymbolInfo(symbolName: string): SymbolInfo {
     volume_precision: 0,
 
     has_intraday: true,
-    intraday_multipliers: ["3", "15", "30", "60", "120", "240"],
+  intraday_multipliers: ["1", "3", "5", "15", "30", "60", "120", "240"],
 
   has_daily: true,
     supported_resolutions: SUPPORTED_RESOLUTIONS,
@@ -287,13 +289,20 @@ export function createTvDatafeed() {
 
         const [offlineBars, tvBars] = await Promise.all([
           fetchOfflineBars(symbol, resolution),
-          fetchTvHistory(
-            symbol,
-            toTvFeedResolution(resolution),
-            Math.min(Math.max(periodParams.countBack, 500), 5000),
-          ).then(filterUsRthBars),
+          isTvFeedResolution(resolution)
+            ? fetchTvHistory(
+                symbol,
+                toTvFeedResolution(resolution),
+                Math.min(Math.max(periodParams.countBack, 500), 5000),
+              )
+                .then(filterUsRthBars)
+                .catch((error: unknown) => {
+                  console.warn("[TV WS bars] history unavailable", { symbol, resolution, error });
+                  return [];
+                })
+            : Promise.resolve([]),
         ]);
-        // Offline API only supports 3m/15m/30m/1h/2h/4h/1d in configured backend.
+        // Chan API supplies the configured resolutions; TV WS bars replace overlapping recent bars.
         // Use all cached/offline history, letting TV WS replace overlapping recent bars.
         const mergedBars = mergeBarsByTime(offlineBars, tvBars);
         const barsForWindow = selectHistoricalBars(mergedBars, periodParams);
