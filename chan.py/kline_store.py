@@ -38,7 +38,7 @@ kline_store_handler.setFormatter(
 logger.addHandler(kline_store_handler)
 
 
-Level = Literal["1d", "1h", "2h", "4h", "30m", "15m", "3m"]
+Level = Literal["1d", "1h", "2h", "4h", "30m", "15m", "5m", "3m", "1m"]
 
 # 增量更新时相对当前时间的回溯天数
 PULL_BACKFILL_DAYS: dict[str, int] = {
@@ -47,6 +47,8 @@ PULL_BACKFILL_DAYS: dict[str, int] = {
   "4h": 5,
   "30m": 3,
   "15m": 3,
+  "5m": 3,
+  "1m": 5,
 }
 
 # yfinance period / interval 映射
@@ -56,6 +58,9 @@ YFINANCE_INTERVAL: dict[str, str] = {
   "4h": "4h",
   "30m": "30m",
   "15m": "15m",
+  "5m": "5m",
+  # 1m uses the chunked fetch path below; keep this for the shared level map.
+  "1m": "1m",
 }
 
 YFINANCE_PERIOD: dict[str, str] = {
@@ -64,6 +69,8 @@ YFINANCE_PERIOD: dict[str, str] = {
   "4h": "730d",
   "30m": "60d",
   "15m": "60d",
+  "5m": "60d",
+  "1m": "30d",
 }
 
 # 2H/4H 重聚合窗口（覆盖最近 N 天，超出窗口的历史 2H/4H 不动）
@@ -336,6 +343,48 @@ def _update_3m_level(code: str) -> LevelUpdateResult:
   )
 
 
+def _update_1m_level(code: str) -> LevelUpdateResult:
+  """Fetch Yahoo 1m bars in chunks and UPSERT them as level=1m."""
+  now_et = datetime.now(US_EASTERN)
+  start = datetime.combine(
+    now_et.date() - timedelta(days=YAHOO_1M_MAX_DAYS),
+    datetime.min.time(),
+    tzinfo=US_EASTERN,
+  )
+  with engine.connect() as conn:
+    latest = db.get_latest_kline_time(conn, code, "1m")
+  if latest is not None:
+    backfill_start = datetime.combine(
+      latest.date() - timedelta(days=PULL_BACKFILL_DAYS["1m"]),
+      datetime.min.time(),
+      tzinfo=US_EASTERN,
+    )
+    start = max(start, backfill_start)
+
+  try:
+    df_1m = _fetch_yfinance_1m_chunks(code, start, now_et)
+    if df_1m.empty:
+      raise ValueError(f"no 1m bars for {code}")
+  except Exception as e:
+    logger.exception("[UPDATE] code=%s level=1m refresh_failed: %s", code, e)
+    return LevelUpdateResult(code=code, level="1m", latest_time=latest, success=False, error=str(e))
+
+  rows = _df_to_rows(df_1m)
+  with engine.begin() as conn:
+    written = db.upsert_kline(conn, code, "1m", rows)
+    new_latest = db.get_latest_kline_time(conn, code, "1m")
+  logger.info(
+    "[UPDATE] code=%s level=1m fetched=%s upserted=%s latest=%s",
+    code,
+    len(df_1m),
+    written,
+    new_latest,
+  )
+  return LevelUpdateResult(
+    code=code, level="1m", fetched=len(df_1m), upserted=written, latest_time=new_latest
+  )
+
+
 def _df_to_rows(df: pd.DataFrame) -> list[dict]:
   return [
     {
@@ -351,9 +400,9 @@ def _df_to_rows(df: pd.DataFrame) -> list[dict]:
 
 
 def _update_source_level(
-  code: str, level: Literal["1d", "1h", "30m", "15m"]
+  code: str, level: Literal["1d", "1h", "30m", "15m", "5m"]
 ) -> LevelUpdateResult:
-  """拉取并 UPSERT 一个 source level (1D/1H/30M/15M)。
+  """拉取并 UPSERT 一个 source level (1D/1H/30M/15M/5M)。
 
   - 首次（DB 中无数据）：全量拉取（period=20y/730d/60d）
   - 非首次：start = latest_time - backfill_days，捕获 yfinance 复权修正
@@ -498,7 +547,8 @@ def ensure_levels_updated(
 ) -> list[LevelUpdateResult]:
   """确保 (code, level) 在 DB 中是最新数据。
 
-  - source levels (1d/1h/30m/15m): 首次全量，之后增量（带回溯缓冲）
+  - source levels (1d/1h/30m/15m/5m): 首次全量，之后增量（带回溯缓冲）
+  - 1m: 分段拉取 Yahoo 近 29 天数据，之后回溯 5 天
   - 3m: 从 Yahoo 1m 分段拉取后重采样；首次最多约 29 天，之后回溯 5 天
   - derived levels (2h/4h): 从 1H 重聚合最近 7 天
 
@@ -510,9 +560,10 @@ def ensure_levels_updated(
     每个 (code, level) 一个 LevelUpdateResult；失败也返回，success=False
   """
   lvl_set = {l.lower() for l in levels}
-  source_levels = [l for l in lvl_set if l in ("1d", "1h", "30m", "15m")]
+  source_levels = [l for l in lvl_set if l in ("1d", "1h", "30m", "15m", "5m")]
   derived_levels = [l for l in lvl_set if l in ("2h", "4h")]
   three_minute_requested = "3m" in lvl_set
+  one_minute_requested = "1m" in lvl_set
 
   for code in codes:
     is_crypto = _is_crypto(code)
@@ -527,6 +578,13 @@ def ensure_levels_updated(
 
   results: list[LevelUpdateResult] = []
   for code in codes:
+    if one_minute_requested:
+      try:
+        results.append(_update_1m_level(code))
+      except Exception as e:
+        logger.exception("[UPDATE] code=%s level=1m failed: %s", code, e)
+        results.append(LevelUpdateResult(code, "1m", success=False, error=str(e)))
+
     if three_minute_requested:
       try:
         results.append(_update_3m_level(code))

@@ -219,7 +219,9 @@ fn normalize_code(code: &str) -> String {
 fn parse_level(level: &str) -> Result<(CFreq, &'static str, &'static str)> {
     let normalized = level.trim().to_ascii_lowercase();
     let (db_level, resp_level) = match normalized.as_str() {
+        "1m" => ("1m", "1M"),
         "3m" => ("3m", "3M"),
+        "5m" => ("5m", "5M"),
         "15m" => ("15m", "15M"),
         "30m" => ("30m", "30M"),
         "1h" => ("1h", "1H"),
@@ -307,8 +309,10 @@ fn yahoo_interval_period(level: &str) -> Result<(&'static str, &'static str, i64
     Ok(match level {
         "1d" => ("1d", "20y", 5),
         "1h" => ("60m", "730d", 5),
+        "5m" => ("5m", "60d", 3),
         "30m" => ("30m", "60d", 3),
         "15m" => ("15m", "60d", 3),
+        "1m" => anyhow::bail!("1m is fetched through the chunked Yahoo endpoint"),
         "3m" => anyhow::bail!("3m is provided by offline resampling, not Yahoo"),
         _ => anyhow::bail!("{level} is a derived interval, not a Yahoo source interval"),
     })
@@ -550,6 +554,53 @@ async fn update_yahoo_level(
     let rows = fetch_yahoo_klines(http, code, level, start).await?;
     let upserted = upsert_klines(client, code, level, &rows).await?;
     println!("[UPDATE] code={code} level={level} fetched={} upserted={upserted}", rows.len());
+    Ok(())
+}
+
+/// Pull recent Yahoo 1m bars in bounded chunks and store them as level=1m.
+/// Yahoo's 1m history is limited to roughly 30 days and each request to about 7 days.
+async fn update_yahoo_level_1m(http: &HttpClient, client: &Client, code: &str) -> Result<()> {
+    let now_et = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .naive_local();
+    let window_start = (now_et.date() - chrono::Duration::days(YAHOO_1M_MAX_DAYS))
+        .and_hms_opt(0, 0, 0)
+        .context("invalid 1m window start")?;
+    let latest = latest_kline_time(client, code, "1m").await?;
+    let start = latest
+        .map(|latest| {
+            let backfill_date = latest.date() - chrono::Duration::days(5);
+            backfill_date.and_hms_opt(0, 0, 0).expect("midnight is valid")
+        })
+        .unwrap_or(window_start)
+        .max(window_start);
+
+    if start >= now_et {
+        return Ok(());
+    }
+
+    let mut one_minute: std::collections::BTreeMap<NaiveDateTime, KlineUpsert> =
+        std::collections::BTreeMap::new();
+    let mut cursor = start;
+    while cursor < now_et {
+        let end = (cursor + chrono::Duration::days(YAHOO_1M_CHUNK_DAYS)).min(now_et);
+        match fetch_yahoo_1m_chunk(http, code, cursor, end).await {
+            Ok(rows) => {
+                for row in rows {
+                    one_minute.insert(row.time, row);
+                }
+            }
+            Err(error) => {
+                eprintln!("[UPDATE] 1m chunk {code} {cursor}..{end} failed: {error:#}");
+            }
+        }
+        cursor = end;
+    }
+    anyhow::ensure!(!one_minute.is_empty(), "Yahoo Finance returned no usable 1m bars for {code}");
+
+    let rows: Vec<KlineUpsert> = one_minute.into_values().collect();
+    let upserted = upsert_klines(client, code, "1m", &rows).await?;
+    println!("[UPDATE] code={code} level=1m fetched={} upserted={upserted}", rows.len());
     Ok(())
 }
 
@@ -880,7 +931,12 @@ async fn refresh_requested_level(
                 .await?;
             anyhow::ensure!(!exists.is_empty(), "no offline 3m kline data found for {code}");
         }
-        "15m" | "30m" | "1h" | "1d" => {
+        "1m" => {
+            update_yahoo_level_1m(http, client, code)
+                .await
+                .with_context(|| format!("failed refreshing requested kline {code} 1m"))?;
+        }
+        "5m" | "15m" | "30m" | "1h" | "1d" => {
             update_yahoo_level(http, client, code, level)
                 .await
                 .with_context(|| format!("failed refreshing requested kline {code} {level}"))?;

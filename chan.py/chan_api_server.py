@@ -50,7 +50,7 @@ if not logger.handlers:
   logger.addHandler(stream_handler)
 logger.propagate = False
 
-LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
+LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "5M", "3M", "1M"]
 
 # =========================
 # Pydantic models
@@ -59,7 +59,7 @@ LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
 
 class ChanAnalyzeRequest(BaseModel):
   code: str = Field(..., description="美股代码，例如 TSLA")
-  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H / 30M / 15M / 3M")
+  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H / 30M / 15M / 5M / 3M / 1M")
 
 
 class RawKLineItem(BaseModel):

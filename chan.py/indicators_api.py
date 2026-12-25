@@ -13,12 +13,12 @@ import kline_store
 
 router = APIRouter()
 
-LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "3M"]
+LevelType = Literal["1D", "1H", "2H", "4H", "30M", "15M", "5M", "3M", "1M"]
 
 
 class IndicatorsRequest(BaseModel):
   code: str = Field(..., description="美股代码，例如 TSLA")
-  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H / 30M / 15M / 3M")
+  level: LevelType = Field(..., description="级别：1D / 1H / 2H / 4H / 30M / 15M / 5M / 3M / 1M")
 
 
 class IndicatorLinePoint(BaseModel):
