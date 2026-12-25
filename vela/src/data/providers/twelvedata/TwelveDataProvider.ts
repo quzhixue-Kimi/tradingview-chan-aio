@@ -16,24 +16,9 @@ function retryAfterMs(res: Response, fallbackMs: number): number {
     return Number.isFinite(sec) && sec > 0 ? sec * 1000 : fallbackMs;
 }
 
-/**
- * Self-hosted tv-ws-server (TradingView-API bridge) endpoints.
- * All timeframes are served from here via WebSocket (history + live).
- *
- * NOTE: history is fetched over the WebSocket (subscribe → `history`),
- * not the REST endpoint — browsers block the REST call with CORS when the
- * chart is served from another origin, while WebSocket is exempt from CORS.
- */
+/** Live bar updates use the self-hosted WebSocket feed. */
 const TV_WS_SOCKET = 'wss://tvrt.kq2022.eu.org/tv/ws';
-/** Hard cap on bars requested per history call; keep <= server HISTORY_BARS (.env, max 5000). */
-const TV_WS_MAX_COUNT = 2000;
-/** History wait budget. */
-const TV_WS_HISTORY_TIMEOUT_MS = 30_000;
-
-/**
- * Bar count per timeframe group.
- * Short-interval charts (≤30m) load 1000 bars; longer intervals load 800.
- */
+/** Seed count requested when opening a live WebSocket subscription. */
 const TV_WS_COUNT: Record<string, number> = {
     '1': 1500, '3': 1500, '5': 1500, '15': 1500, '30': 1500,
     '60': 1800, '120': 1800, '240': 1800, D: 1800,
@@ -96,7 +81,7 @@ interface CatalogResponse {
     data?: CatalogRow[];
 }
 
-/** One bar from the tv-ws-server `/tv/bars` REST endpoint or `bar` WS message. */
+/** One bar from the tv-ws-server `bar` WebSocket message. */
 interface TvWsBar {
     time?: number;
     open?: number;
@@ -105,6 +90,28 @@ interface TvWsBar {
     close?: number;
     volume?: number | null;
 }
+
+interface ChanRawKline {
+    time?: string;
+    open?: number;
+    high?: number;
+    low?: number;
+    close?: number;
+    volume?: number | null;
+}
+
+interface ChanAnalyzeResponse {
+    code?: number;
+    message?: string;
+    data?: { raw_kline_list?: ChanRawKline[] };
+}
+
+const CHAN_ANALYZE_URL = 'https://chan.kq2022.eu.org/api/chan/analyze';
+
+const TF_TO_CHAN_LEVEL: Record<string, string> = {
+    '1': '1M', '3': '3M', '5': '5M', '15': '15M', '30': '30M',
+    '60': '1H', '120': '2H', '240': '4H', D: '1D',
+};
 
 /** Map one tv-ws-server bar to neutral OHLCV (`time` is already epoch ms). */
 function tvWsBarToOHLCV(v: TvWsBar): OHLCV {
@@ -116,6 +123,40 @@ function tvWsBarToOHLCV(v: TvWsBar): OHLCV {
         close: Number(v.close),
         volume: v.volume != null ? Number(v.volume) : 0,
     };
+}
+
+/** Chan timestamps are naive New York wall times; convert with the correct DST offset. */
+function chanTimeToEpochMs(value: string): number {
+    const match = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})$/.exec(value);
+    if (!match) return NaN;
+    const [, year, month, day, hour, minute] = match;
+    const wallAsUtc = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+    let utcMs = wallAsUtc + 5 * 60 * 60_000;
+    const formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/New_York',
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    });
+    for (let i = 0; i < 2; i += 1) {
+        const parts = formatter.formatToParts(new Date(utcMs));
+        const get = (type: Intl.DateTimeFormatPartTypes): number =>
+            Number(parts.find((part) => part.type === type)?.value);
+        const representedWallAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'));
+        utcMs = wallAsUtc - (representedWallAsUtc - utcMs);
+    }
+    return utcMs;
+}
+
+function chanBarToOHLCV(bar: ChanRawKline): OHLCV | null {
+    if (!bar.time) return null;
+    const time = chanTimeToEpochMs(bar.time);
+    const open = Number(bar.open);
+    const high = Number(bar.high);
+    const low = Number(bar.low);
+    const close = Number(bar.close);
+    const volume = bar.volume == null ? 0 : Number(bar.volume);
+    if (![time, open, high, low, close, volume].every(Number.isFinite)) return null;
+    return { time, open, high, low, close, volume };
 }
 
 /** Normalize a user timeframe to a canonical key. */
@@ -172,9 +213,8 @@ function mergeSymbols(...lists: readonly (readonly SymbolDescriptor[])[]): Symbo
 }
 
 /**
- * Market-data provider backed by the self-hosted tv-ws-server
- * (TradingView-API bridge). Serves US stocks and ETFs via WebSocket
- * for all supported timeframes (history + live).
+ * Market-data provider backed by Chan REST history and the self-hosted tv-ws-server
+ * WebSocket for live bars.
  *
  *   import { TwelveDataProvider } from 'vela/providers/twelvedata';
  *   chart.data.registerProvider('twelvedata', new TwelveDataProvider(tvWsToken));
@@ -219,13 +259,39 @@ export class TwelveDataProvider implements DataProvider {
         return this.symbolsPromise;
     }
 
-    getBars(ticker: string, timeframe: string, range: BarRange): Promise<OHLCV[]> {
+    async getBars(ticker: string, timeframe: string, range: BarRange): Promise<OHLCV[]> {
         const tf = normalizeTf(timeframe);
-        if (!TF_TO_MS[tf]) {
-            console.warn(`[vela] tv-ws-server: timeframe "${timeframe}" is not supported.`);
-            return Promise.resolve([]);
+        const level = TF_TO_CHAN_LEVEL[tf];
+        if (!TF_TO_MS[tf] || !level) {
+            console.warn(`[vela] Chan API: timeframe "${timeframe}" is not supported.`);
+            return [];
         }
-        return this.getTvWsBars(ticker, tf, range);
+        const symbol = ticker.trim().toUpperCase().split(':').at(-1)?.split('.')[0] ?? '';
+        if (!symbol) return [];
+        try {
+            const response = await fetch(CHAN_ANALYZE_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code: `${symbol}.US`, level }),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const payload = await response.json() as ChanAnalyzeResponse;
+            if (payload.code !== 0) {
+                throw new Error(payload.message ?? `API code ${String(payload.code)}`);
+            }
+            const bars = (payload.data?.raw_kline_list ?? [])
+                .map(chanBarToOHLCV)
+                .filter((bar): bar is OHLCV => bar !== null);
+            const from = range.from;
+            const to = range.to;
+            const inRange = bars.filter((bar) =>
+                (from === undefined || bar.time >= from) && (to === undefined || bar.time <= to),
+            );
+            return dedupeSorted(inRange);
+        } catch (error) {
+            console.warn(`[vela] Chan API: history request failed for ${symbol} ${level}`, error);
+            return [];
+        }
     }
 
     async getSymbolInfo(ticker: string): Promise<SymbolInfo | undefined> {
@@ -263,65 +329,6 @@ export class TwelveDataProvider implements DataProvider {
         const tf = normalizeTf(timeframe);
         if (!TF_TO_MS[tf]) return () => {};
         return this.subscribeTvWs(this.tvSymbol(ticker), tf, onBar);
-    }
-
-    // ── tv-ws-server (all timeframes) ────────────────────────────────────────
-
-    /** History from the self-hosted tv-ws-server (subscribe → `history` over WebSocket). */
-    private getTvWsBars(ticker: string, tf: string, range: BarRange): Promise<OHLCV[]> {
-        const defaultCount = TV_WS_COUNT[tf] ?? 800;
-        const count = Math.min(Math.max(range.limit && range.limit !== 500 ? range.limit : defaultCount, 1), TV_WS_MAX_COUNT);
-        const symbol = this.tvSymbol(ticker);
-        if (typeof WebSocket === 'undefined') return Promise.resolve([]);
-        return new Promise<OHLCV[]>((resolve) => {
-            let done = false;
-            let ws: WebSocket | null = null;
-            const finish = (bars: OHLCV[]): void => {
-                if (done) return;
-                done = true;
-                clearTimeout(timer);
-                if (ws) {
-                    try {
-                        ws.close();
-                    } catch {
-                        // already closing — nothing to do
-                    }
-                    ws = null;
-                }
-                resolve(bars);
-            };
-            const timer = setTimeout(() => {
-                console.warn(`[vela] tv-ws-server: history timeout for ${symbol} ${tf}`);
-                finish([]);
-            }, TV_WS_HISTORY_TIMEOUT_MS);
-            try {
-                ws = new WebSocket(`${TV_WS_SOCKET}?token=${this.tvWsToken}`);
-            } catch (e) {
-                console.warn(`[vela] tv-ws-server: failed to connect for ${symbol} ${tf} — ${e instanceof Error ? e.message : String(e)}`);
-                finish([]);
-                return;
-            }
-            ws.onopen = () => {
-                ws!.send(JSON.stringify({ action: 'subscribe', symbol, resolution: tf, count }));
-            };
-            ws.onmessage = (ev) => {
-                let m: { type?: string; bars?: TvWsBar[]; code?: string; message?: string };
-                try {
-                    m = JSON.parse(String(ev.data)) as typeof m;
-                } catch {
-                    return;
-                }
-                if (m.type === 'history' && Array.isArray(m.bars)) {
-                    finish(dedupeSorted(m.bars.map(tvWsBarToOHLCV).filter((b) => b.time > 0)));
-                } else if (m.type === 'error') {
-                    console.warn(`[vela] tv-ws-server: ${String(m.message ?? m.code ?? 'error')} (${symbol} ${tf})`);
-                    finish([]);
-                }
-                // 'subscribed' / 'pong' / 'status' / 'bar' need no action here
-            };
-            ws.onerror = () => finish([]);
-            ws.onclose = () => finish([]);
-        });
     }
 
     /**

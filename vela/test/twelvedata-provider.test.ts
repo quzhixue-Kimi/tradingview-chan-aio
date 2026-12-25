@@ -35,102 +35,72 @@ describe('TwelveData pure helpers', () => {
     });
 });
 
-describe('TwelveDataProvider.getBars — all timeframes go to tv-ws-server', () => {
+describe('TwelveDataProvider.getBars — history comes from Chan REST', () => {
     afterEach(() => vi.unstubAllGlobals());
 
-    /** Minimal fake WebSocket capturing instances; the test drives onopen/onmessage/onclose. */
-    function stubWebSocket() {
-        const instances: {
-            url: string;
-            sent: string[];
-            onopen: (() => void) | null;
-            onmessage: ((ev: { data: string }) => void) | null;
-            onclose: (() => void) | null;
-            onerror: (() => void) | null;
-            readyState: number;
-            closed: boolean;
-            close: () => void;
-        }[] = [];
-        class FakeWS {
-            static OPEN = 1;
-            url: string;
-            sent: string[] = [];
-            onopen: (() => void) | null = null;
-            onmessage: ((ev: { data: string }) => void) | null = null;
-            onclose: (() => void) | null = null;
-            onerror: (() => void) | null = null;
-            readyState = 1;
-            closed = false;
-            constructor(url: string) {
-                this.url = url;
-                instances.push(this as unknown as (typeof instances)[number]);
-            }
-            send(s: string) {
-                this.sent.push(s);
-            }
-            close() {
-                this.closed = true;
-            }
-        }
-        vi.stubGlobal('WebSocket', FakeWS);
-        return instances;
+    const rawBars = [
+        { idx: 0, time: '2026/07/01 09:30', open: 10, high: 12, low: 9, close: 11, volume: 100 },
+        { idx: 1, time: '2026/12/24 13:00', open: 11, high: 13, low: 10, close: 12, volume: 200 },
+    ];
+
+    function stubChanFetch() {
+        const fetchMock = vi.fn(async () => ({
+            ok: true,
+            json: async () => ({ code: 0, message: 'ok', data: { raw_kline_list: rawBars } }),
+        }) as Response);
+        vi.stubGlobal('fetch', fetchMock);
+        return fetchMock;
     }
 
     it('advertises the 3-minute timeframe', () => {
         expect(new TwelveDataProvider('k', 'test-token').info().supportedTimeframes).toContain('3');
     });
 
-    it('fetches 3m history over the tv-ws-server WebSocket (subscribe → history)', async () => {
-        const sockets = stubWebSocket();
-        const pending = new TwelveDataProvider('k', 'test-token').getBars('QQQ', '3', { limit: 500 });
+    it('requests 5m Chan history and converts New York wall times with DST', async () => {
+        const fetchMock = stubChanFetch();
+        const bars = await new TwelveDataProvider('k', 'test-token').getBars('NASDAQ:TSLA', '5', { limit: 500 });
 
-        expect(sockets.length).toBe(1);
-        expect(sockets[0]!.url).toBe('wss://tvrt.kq2022.eu.org/tv/ws?token=test-token');
-        sockets[0]!.onopen!();
-        expect(sockets[0]!.sent).toEqual([
-            JSON.stringify({ action: 'subscribe', symbol: 'NASDAQ:QQQ', resolution: '3', count: 500 }),
+        expect(fetchMock).toHaveBeenCalledWith('https://chan.kq2022.eu.org/api/chan/analyze', expect.objectContaining({
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: 'TSLA.US', level: '5M' }),
+        }));
+        expect(bars.map((bar) => bar.time)).toEqual([
+            Date.UTC(2026, 6, 1, 13, 30), // EDT = UTC-4
+            Date.UTC(2026, 11, 24, 18, 0), // EST = UTC-5
         ]);
-
-        sockets[0]!.onmessage!({ data: JSON.stringify({ type: 'history', bars: TV_BARS.bars }) });
-        const bars = await pending;
-
-        expect(bars.length).toBe(3);
-        expect(bars[0]).toEqual({ time: 1791829800000, open: 745.63, high: 745.69, low: 745.35, close: 745.37, volume: 56319 });
-        expect(bars.map((b) => b.time)).toEqual([1791829800000, 1791829980000, 1791830160000]); // ascending
-        expect(sockets[0]!.closed).toBe(true); // temp socket closed after history
+        expect(bars[0]).toMatchObject({ open: 10, high: 12, low: 9, close: 11, volume: 100 });
     });
 
-    it('fetches 5m history over the tv-ws-server WebSocket too (not Twelve Data)', async () => {
-        const sockets = stubWebSocket();
-        const pending = new TwelveDataProvider('k', 'test-token').getBars('QQQ', '5', { limit: 500 });
+    it('returns the full REST history even when it has more than 2000 bars', async () => {
+        const manyBars = Array.from({ length: 2501 }, (_, idx) => {
+            const date = new Date(Date.UTC(2026, 0, 1, 0, idx));
+            const time = [
+                date.getUTCFullYear(),
+                String(date.getUTCMonth() + 1).padStart(2, '0'),
+                String(date.getUTCDate()).padStart(2, '0'),
+            ].join('/') + ` ${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')}`;
+            return { idx, time, open: 10, high: 12, low: 9, close: 11, volume: 100 };
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true,
+            json: async () => ({ code: 0, message: 'ok', data: { raw_kline_list: manyBars } }),
+        }) as Response));
 
-        expect(sockets.length).toBe(1);
-        expect(sockets[0]!.url).toBe('wss://tvrt.kq2022.eu.org/tv/ws?token=test-token');
-        sockets[0]!.onopen!();
-        expect(sockets[0]!.sent).toEqual([
-            JSON.stringify({ action: 'subscribe', symbol: 'NASDAQ:QQQ', resolution: '5', count: 500 }),
-        ]);
-
-        sockets[0]!.onmessage!({ data: JSON.stringify({ type: 'history', bars: TV_BARS.bars }) });
-        const bars = await pending;
-        expect(bars.length).toBe(3);
-        expect(sockets[0]!.closed).toBe(true);
+        const bars = await new TwelveDataProvider('k', 'test-token').getBars('QQQ', '1', { limit: 500 });
+        expect(bars).toHaveLength(2501);
     });
 
-    it('returns [] and warns when the tv-ws-server reports an error', async () => {
+    it('returns [] and warns when Chan REST reports an error', async () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        const sockets = stubWebSocket();
-        const pending = new TwelveDataProvider('k', 'test-token').getBars('QQQ', '3', { limit: 500 });
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 }) as Response));
 
-        sockets[0]!.onopen!();
-        sockets[0]!.onmessage!({ data: JSON.stringify({ type: 'error', code: 'load_timeout', message: 'boom' }) });
-
-        expect(await pending).toEqual([]);
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining('tv-ws-server'));
+        expect(await new TwelveDataProvider('k', 'test-token').getBars('QQQ', '3', { limit: 500 })).toEqual([]);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('Chan API: history request failed for QQQ 3M'), expect.any(Error));
         warn.mockRestore();
     });
 
-    it('loads mocked stock and ETF catalogs while keeping bars on tv-ws-server', async () => {
+    it('loads mocked stock and ETF catalogs from Twelve Data', async () => {
         const fetchMock = vi.fn(async (input: string | URL) => {
             const url = new URL(String(input));
             if (url.pathname === '/stocks') return { ok: true, status: 200, json: async () => ({ data: [{ symbol: 'ABC', name: 'Example Inc', exchange: 'NASDAQ', type: 'Common Stock' }] }) } as Response;
