@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -37,7 +38,7 @@ kline_store_handler.setFormatter(
 logger.addHandler(kline_store_handler)
 
 
-Level = Literal["1d", "1h", "2h", "4h", "30m", "15m"]
+Level = Literal["1d", "1h", "2h", "4h", "30m", "15m", "3m"]
 
 # 增量更新时相对当前时间的回溯天数
 PULL_BACKFILL_DAYS: dict[str, int] = {
@@ -67,6 +68,13 @@ YFINANCE_PERIOD: dict[str, str] = {
 
 # 2H/4H 重聚合窗口（覆盖最近 N 天，超出窗口的历史 2H/4H 不动）
 REAGG_WINDOW_DAYS = 5
+
+# Yahoo 1m data is only available for roughly the most recent 30 days and
+# requests are kept to <= 7-day chunks, matching analyze_api.rs.
+YAHOO_1M_MAX_DAYS = 29
+YAHOO_1M_CHUNK_DAYS = 7
+THREE_MIN_BACKFILL_DAYS = 5
+US_EASTERN = ZoneInfo("America/New_York")
 
 
 @dataclass
@@ -172,6 +180,160 @@ def _align_intraday_end_time(df: pd.DataFrame, level: Level) -> pd.DataFrame:
     lambda x: _apply_intraday_bar_end_time(x, bar_minutes)
   )
   return out[["time", "open", "high", "low", "close", "volume"]]
+
+
+def _fetch_yfinance_1m_chunks(
+  code: str, start: datetime, end: datetime
+) -> pd.DataFrame:
+  """Fetch recent 1m bars in small chunks, keeping partial successes."""
+  import yfinance as yf
+
+  ticker = yf.Ticker(code.upper())
+  frames: list[pd.DataFrame] = []
+  cursor = start
+  while cursor < end:
+    chunk_end = min(cursor + timedelta(days=YAHOO_1M_CHUNK_DAYS), end)
+    try:
+      part = ticker.history(
+        start=cursor,
+        end=chunk_end,
+        interval="1m",
+        auto_adjust=False,
+        actions=False,
+      )
+      if part is not None and not part.empty:
+        part = part.reset_index()
+        time_col = "Date" if "Date" in part.columns else "Datetime"
+        part = part.rename(
+          columns={
+            time_col: "time",
+            "Open": "open",
+            "High": "high",
+            "Low": "low",
+            "Close": "close",
+            "Volume": "volume",
+          }
+        )
+        frames.append(part[["time", "open", "high", "low", "close", "volume"]])
+    except Exception:
+      logger.exception(
+        "[UPDATE] 1m chunk failed code=%s start=%s end=%s",
+        code,
+        cursor,
+        chunk_end,
+      )
+    cursor = chunk_end
+
+  if not frames:
+    raise ValueError(f"yfinance returns no usable 1m data for {code}")
+
+  df = pd.concat(frames, ignore_index=True)
+  df["time"] = pd.to_datetime(df["time"], errors="coerce")
+  df = df.dropna(subset=["time"])
+  if getattr(df["time"].dt, "tz", None) is not None:
+    # Keep New York wall-clock values, as the kline table stores naive ET.
+    df["time"] = df["time"].dt.tz_convert(US_EASTERN).dt.tz_localize(None)
+  return (
+    df.sort_values("time")
+    .drop_duplicates(subset=["time"], keep="last")
+    .reset_index(drop=True)
+  )
+
+
+def _resample_1m_to_3m(df_1m: pd.DataFrame, now_et: datetime) -> pd.DataFrame:
+  """Aggregate completed regular-session 1m bars into 3m bars."""
+  if df_1m.empty:
+    return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
+
+  # Keep only US regular-session bars (09:30 inclusive, 16:00 exclusive).
+  times = df_1m["time"]
+  minutes = times.dt.hour * 60 + times.dt.minute
+  regular = df_1m[(minutes >= 9 * 60 + 30) & (minutes < 16 * 60)].copy()
+  if regular.empty:
+    return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
+
+  aggregated = (
+    regular.set_index("time")
+    .resample("3min", origin="start_day", closed="left", label="left")
+    .agg(
+      {
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum",
+      }
+    )
+    .dropna(subset=["open", "high", "low", "close"])
+    .reset_index()
+  )
+  now_wall = now_et.replace(tzinfo=None)
+  # Do not persist a bucket that has not closed yet.
+  aggregated = aggregated[aggregated["time"] + pd.Timedelta(minutes=3) <= now_wall]
+  return aggregated[["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+
+
+def _update_3m_level(code: str) -> LevelUpdateResult:
+  """Fetch Yahoo 1m bars, resample to 3m, and UPSERT the requested level."""
+  now_et = datetime.now(US_EASTERN)
+  window_start = (now_et.date() - timedelta(days=YAHOO_1M_MAX_DAYS))
+  start = datetime.combine(window_start, datetime.min.time(), tzinfo=US_EASTERN)
+
+  with engine.connect() as conn:
+    latest = db.get_latest_kline_time(conn, code, "3m")
+  if latest is not None:
+    backfill_start = datetime.combine(
+      latest.date() - timedelta(days=THREE_MIN_BACKFILL_DAYS),
+      datetime.min.time(),
+      tzinfo=US_EASTERN,
+    )
+    start = max(start, backfill_start)
+
+  if start >= now_et:
+    return LevelUpdateResult(code=code, level="3m", latest_time=latest)
+
+  try:
+    df_1m = _fetch_yfinance_1m_chunks(code, start, now_et)
+    df_3m = _resample_1m_to_3m(df_1m, now_et)
+    if df_3m.empty:
+      raise ValueError(f"no completed regular-session 3m bars for {code}")
+  except Exception as e:
+    logger.exception("[UPDATE] code=%s level=3m refresh_failed: %s", code, e)
+    return LevelUpdateResult(code=code, level="3m", latest_time=latest, success=False, error=str(e))
+
+  rows = _df_to_rows(df_3m)
+  with engine.begin() as conn:
+    written = db.upsert_kline(conn, code, "3m", rows)
+    # Match analyze_api.rs: remove a potentially stale, still-forming 3m bar.
+    now_wall = now_et.replace(tzinfo=None)
+    if 9 * 60 + 30 <= now_wall.hour * 60 + now_wall.minute < 16 * 60:
+      current_bucket_minute = now_wall.hour * 60 + now_wall.minute
+      current_bucket_minute -= current_bucket_minute % 3
+      current_bucket = now_wall.replace(
+        hour=current_bucket_minute // 60,
+        minute=current_bucket_minute % 60,
+        second=0,
+        microsecond=0,
+      )
+      stmt = db.kline.delete().where(
+        db.kline.c.code == code,
+        db.kline.c.level == "3m",
+        db.kline.c.time == current_bucket,
+      )
+      conn.execute(stmt)
+    new_latest = db.get_latest_kline_time(conn, code, "3m")
+
+  logger.info(
+    "[UPDATE] code=%s level=3m source=1m fetched=%s resampled=%s upserted=%s latest=%s",
+    code,
+    len(df_1m),
+    len(df_3m),
+    written,
+    new_latest,
+  )
+  return LevelUpdateResult(
+    code=code, level="3m", fetched=len(df_1m), upserted=written, latest_time=new_latest
+  )
 
 
 def _df_to_rows(df: pd.DataFrame) -> list[dict]:
@@ -337,6 +499,7 @@ def ensure_levels_updated(
   """确保 (code, level) 在 DB 中是最新数据。
 
   - source levels (1d/1h/30m/15m): 首次全量，之后增量（带回溯缓冲）
+  - 3m: 从 Yahoo 1m 分段拉取后重采样；首次最多约 29 天，之后回溯 5 天
   - derived levels (2h/4h): 从 1H 重聚合最近 7 天
 
   Args:
@@ -349,6 +512,7 @@ def ensure_levels_updated(
   lvl_set = {l.lower() for l in levels}
   source_levels = [l for l in lvl_set if l in ("1d", "1h", "30m", "15m")]
   derived_levels = [l for l in lvl_set if l in ("2h", "4h")]
+  three_minute_requested = "3m" in lvl_set
 
   for code in codes:
     is_crypto = _is_crypto(code)
@@ -363,6 +527,13 @@ def ensure_levels_updated(
 
   results: list[LevelUpdateResult] = []
   for code in codes:
+    if three_minute_requested:
+      try:
+        results.append(_update_3m_level(code))
+      except Exception as e:
+        logger.exception("[UPDATE] code=%s level=3m failed: %s", code, e)
+        results.append(LevelUpdateResult(code, "3m", success=False, error=str(e)))
+
     if needs_1h:
       try:
         results.append(_update_source_level(code, "1h"))
