@@ -48,7 +48,7 @@ def main():
     assert all(t["timeframe"] in ("1H", "2H", "4H") for t in store.trades)
     assert all(s["status"] == "recorded" for s in store.signals
                if s["timeframe"] == "30M" and s["status"] != "vetoed")
-    assert {tf for _, tf, _ in sent} <= {"1H", "2H", "4H", "30M"}
+    assert {tf for _, tf, _ in sent} <= {"1H", "2H", "4H"}  # 30M只记录不发
     # 关执行开关：只记信号不成交
     store2 = MemoryStore()
     run_dryrun(dates[-1], switches=DryRunSwitches(notify=False, execute=False),

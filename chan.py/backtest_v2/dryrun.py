@@ -15,7 +15,7 @@
 
 - 周期：1H/2H/4H 三周期各自独立执行买入卖出（独立持仓/信号/成交，
   表以 timeframe 字段区分 level），30M 只记录不成交；15 只默认名单；
-  每只每周期 10 股一仓位。日报/邮件按 level 分开发，主题带周期。
+  每只每周期 10 股一仓位。日报/邮件按 level 分开发 1H/2H/4H 三封，主题带周期，30M 只记录不发。
 - 时序（北京时间早上调度最后一步）：扫描上一美股交易日确认的信号落表，
   对已到执行日（次一交易日开盘 bar 已存在）的 pending 信号虚拟成交，
   按最新收盘更新浮动盈亏，生成日报并发 Discord+邮件。
@@ -410,7 +410,7 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
             notify_result = {"skipped": "duplicate_target", "date": target_date}
         else:
             notify_result = {}
-            for tf in RECORD_TIMEFRAMES:
+            for tf in sorted(EXEC_TIMEFRAMES):  # 只发1H/2H/4H三封，30M只记录不发
                 try:
                     notify_result[tf] = (notify_fn or send_report)(reports[tf], target_date, tf)
                 except TypeError:  # 旧 notify_fn(text, date) 两参兼容
