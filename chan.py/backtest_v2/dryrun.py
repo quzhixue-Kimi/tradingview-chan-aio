@@ -13,7 +13,9 @@
   向下笔确认/破蓝梯子下方/神奇九转只留7/顶分型锚点+2..+4窗口内
   向下虚笔首次出现，只记录预警不离场。
 
-- 周期：2H 执行，1H 只记录不执行；15 只默认名单；每只 10 股一仓位。
+- 周期：1H/2H/4H 三周期各自独立执行买入卖出（独立持仓/信号/成交，
+  表以 timeframe 字段区分 level），30M 只记录不成交；15 只默认名单；
+  每只每周期 10 股一仓位。日报/邮件按 level 分开发，主题带周期。
 - 时序（北京时间早上调度最后一步）：扫描上一美股交易日确认的信号落表，
   对已到执行日（次一交易日开盘 bar 已存在）的 pending 信号虚拟成交，
   按最新收盘更新浮动盈亏，生成日报并发 Discord+邮件。
@@ -39,11 +41,12 @@ from .dryrun_store import MemoryStore, PgStore
 from .strategy_b_v8 import prepare_indicators
 from .strategy_m import run_m_ma60
 
-EXEC_TIMEFRAME = "2H"
+EXEC_TIMEFRAMES = {"1H", "2H", "4H"}
 # M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
-M_MA60_REASONS = {"bottom_fractal_virtualbi_nowindow_survive1_yang_blue", "exit_death_cross",
-                  "exit_down_virtual_blue_below", "stop_window_low"}
-RECORD_TIMEFRAMES = ["2H", "1H"]
+M_MA60_REASONS = {"bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf",
+                  "exit_death_cross_mtf", "exit_down_virtual_blue_below_mtf",
+                  "stop_window_low_mtf"}
+RECORD_TIMEFRAMES = ["1H", "2H", "4H", "30M"]
 
 
 @dataclass
@@ -66,7 +69,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
     """扫描 target_date（美股交易日）确认的 M_ma60 信号/预警/否决，落 signal_log。
 
     bars_by_key: {(code, timeframe): df}，df 含 time/open/high/low/close。
-    2H 信号 status=pending 待执行；1H status=recorded 只记录；
+    1H/2H/4H 信号 status=pending 待执行；30M status=recorded 只记录；
     预警 status=recorded 只记录不成交；否决 status=vetoed。
     """
     cfg = cfg or _f2_config()
@@ -80,7 +83,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
         for sig in signals:
             if str(sig.confirm_time)[:10] != target_date:
                 continue
-            status = "pending" if tf == EXEC_TIMEFRAME else "recorded"
+            status = "pending" if tf in EXEC_TIMEFRAMES else "recorded"
             sid = store.insert_signal({
                 "signal_date": target_date, "code": code, "timeframe": tf,
                 "direction": sig.action, "reason": sig.reason,
@@ -143,10 +146,10 @@ def expire_legacy_pending(store) -> int:
 
 
 def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> dict:
-    """执行已到次一交易日开盘的 pending 信号（2H），虚拟成交记账。
+    """执行已到次一交易日开盘的 pending 信号（1H/2H/4H），虚拟成交记账。
 
-    执行价 = 信号日之后第一根 2H bar 开盘价 ± 滑点；手续费 0.05%。
-    一代码一仓位：已有持仓的 buy、空仓的 sell 直接过期。
+    执行价 = 信号日之后第一根该周期 bar 开盘价 ± 滑点；手续费 0.05%。
+    一代码一周期一仓位：已有持仓的 buy、空仓的 sell 直接过期。
     离场信号由 scan_signals / check_stop_loss 落 pending，本函数在
     下一交易日 bar 出现时按开盘价执行。
     """
@@ -176,7 +179,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            if sig.get("reason") == "bottom_fractal_virtualbi_nowindow_survive1_yang_blue" and stop:
+            if sig.get("reason") == "bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf" and stop:
                 stop_price = float(stop)  # 中1锚点止损原样（回测无止损上限）
             else:
                 stop_price = max(float(stop), cap) if stop else cap
@@ -286,13 +289,19 @@ def update_pnl(store, bars_by_key: dict, target_date: str) -> int:
     return n
 
 
-def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) -> str:
+def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict,
+                 timeframe: str | None = None) -> str:
     signals = store.signals_on(target_date)
     trades = store.trades_on(target_date)
     positions = store.all_positions()
+    if timeframe:
+        signals = [x for x in signals if x.get("timeframe") == timeframe]
+        trades = [x for x in trades if x.get("timeframe") == timeframe]
+        positions = [x for x in positions if x.get("timeframe") == timeframe]
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（M_ma60 虚笔存在+存活1根+阳K蓝梯子金叉，2H 执行 / 1H 记录）",
-             f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
+    level = timeframe or "1H/2H/4H 执行 / 30M 记录"
+    lines = [f"dry-run 日报 {target_date} [{level}]（M_ma60 虚笔存在+存活1根+阳K蓝梯子金叉，{level}）",
+             f"新信号 {scan_stats.get('signals', 0)}，30M 记录 {scan_stats.get('recorded', 0)}，"
              f"预警 {scan_stats.get('warnings', 0)}，"
              f"执行成交 {exec_stats.get('executed', 0)}，"
              f"过期 {exec_stats.get('expired', 0)}，待执行 {exec_stats.get('waiting', 0)}"]
@@ -320,23 +329,26 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if vetoed:
         lines.append(f"否决 {len(vetoed)} 个。")
     if scan_stats.get("legacy_expired"):
-        lines.append(f"规则切换 M_ma60 去窗口上限+虚笔存在+存活1根+阳K蓝梯子金叉（底分型+2起无上限、向上虚笔存在期间的触发根记信号且该根阳K/收盘>=蓝下沿/蓝整体在黄上方、+1根不消失确认成交、止损窗口+2..+4、严定义死叉/向下虚笔离场、九转只留7+顶分型预警）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+        lines.append(f"规则切换 M_ma60 多周期执行（1H/2H/4H 独立执行、30M 只记录，规则同存活1根版）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
                      "现有持仓按新规则重新判定。")
     return "\n".join(lines)
 
 
-def send_report(text: str, target_date: str) -> dict:
-    """复用现有 discord_notify / email_notify；任一失败不阻断另一渠道。"""
-    result = {}
+def send_report(text: str, target_date: str, timeframe: str = "") -> dict:
+    """复用现有 discord_notify / email_notify；任一失败不阻断另一渠道。
+
+    日志内容不变，主题带 level：1H/2H/4H 执行，30M 标只记录。"""
+    subject = f"dry-run 日报 {target_date} [{timeframe}]" + ("（只记录）" if timeframe == "30M" else "")
+    result = {"subject": subject}
     try:
         from discord_notify import send_discord_message
-        send_discord_message(text)
+        send_discord_message(subject + "\n" + text)
         result["discord"] = "ok"
     except Exception as e:  # noqa: BLE001
         result["discord"] = f"error: {e}"
     try:
         from email_notify import send_email
-        send_email(f"dry-run 日报 {target_date}", text)
+        send_email(subject, text)
         result["email"] = "ok"
     except Exception as e:  # noqa: BLE001
         result["email"] = f"error: {e}"
@@ -381,7 +393,9 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
     if switches.execute:
         exec_stats.update(execute_pending(store, bars))
     update_pnl(store, bars, target_date)
-    report = build_report(store, target_date, scan_stats, exec_stats)
+    reports = {tf: build_report(store, target_date, scan_stats, exec_stats, tf)
+               for tf in RECORD_TIMEFRAMES}
+    report = "\n\n".join(reports[tf] for tf in RECORD_TIMEFRAMES)
     notify_result = None
     if switches.notify:
         # 重复扫描同一交易日（如周六已扫周五、周一 target 对齐回周五）：
@@ -395,13 +409,18 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
                 and exec_stats.get("stop_loss", 0) == 0):
             notify_result = {"skipped": "duplicate_target", "date": target_date}
         else:
-            notify_result = (notify_fn or send_report)(report, target_date)
+            notify_result = {}
+            for tf in RECORD_TIMEFRAMES:
+                try:
+                    notify_result[tf] = (notify_fn or send_report)(reports[tf], target_date, tf)
+                except TypeError:  # 旧 notify_fn(text, date) 两参兼容
+                    notify_result[tf] = notify_fn(reports[tf], target_date)
     return {"date": target_date, "scan": scan_stats, "execute": exec_stats,
-            "report": report, "notify": notify_result}
+            "report": report, "reports": reports, "notify": notify_result}
 
 
 def main():
-    p = argparse.ArgumentParser(description="dry-run（M_ma60，2H 执行/1H 记录）")
+    p = argparse.ArgumentParser(description="dry-run（M_ma60，1H/2H/4H 执行/30M 记录）")
     p.add_argument("--date", default=(date.today() - timedelta(days=1)).isoformat(),
                    help="扫描的美股交易日 YYYY-MM-DD，默认昨天")
     p.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))

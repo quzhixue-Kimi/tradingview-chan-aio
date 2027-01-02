@@ -19,7 +19,7 @@ from backtest_v2.selftest_synthetic import synthetic_bars  # noqa: E402
 
 def main():
     df = synthetic_bars(days=120, bars_per_day=4)  # 近似 2H 节奏
-    bars = {("TEST", "2H"): df, ("TEST", "1H"): df}
+    bars = {("TEST", tf): df for tf in ("1H", "2H", "4H", "30M")}
     dates = sorted({str(t)[:10] for t in df["time"]})
     store = MemoryStore()
     sent = []
@@ -28,7 +28,7 @@ def main():
     for d in dates[-30:]:
         out = run_dryrun(d, switches=DryRunSwitches(notify=True), store=store,
                          bars_by_key=bars,
-                         notify_fn=lambda text, dt: sent.append((dt, text)) or {"ok": True})
+                         notify_fn=lambda text, dt, tf: sent.append((dt, tf, text)) or {"ok": True})
         total_signals += out["scan"]["signals"] + out["scan"]["recorded"]
     print(f"[selftest-dryrun] signals={len(store.signals)} trades={len(store.trades)} "
           f"positions={len(store.positions)} pnl_rows={len(store.pnl)} reports={len(sent)}")
@@ -44,10 +44,11 @@ def main():
     assert len(buys) - len(sells) == len(store.positions), (len(buys), len(sells))
     for t in sells:
         assert t["realized_pnl"] is not None
-    # 1H 只记录不执行：成交周期只能是 2H
-    assert all(t["timeframe"] == "2H" for t in store.trades)
+    # 1H/2H/4H 执行、30M 只记录不成交；日报按 level 分发
+    assert all(t["timeframe"] in ("1H", "2H", "4H") for t in store.trades)
     assert all(s["status"] == "recorded" for s in store.signals
-               if s["timeframe"] == "1H" and s["status"] != "vetoed")
+               if s["timeframe"] == "30M" and s["status"] != "vetoed")
+    assert {tf for _, tf, _ in sent} <= {"1H", "2H", "4H", "30M"}
     # 关执行开关：只记信号不成交
     store2 = MemoryStore()
     run_dryrun(dates[-1], switches=DryRunSwitches(notify=False, execute=False),
@@ -74,7 +75,7 @@ def main():
     assert out["execute"]["executed"] == 1 and len(store3.positions) == 0, out
     assert store3.trades[-1]["realized_pnl"] is not None
     print("[selftest-dryrun] 成交闭环 OK")
-    print("[selftest-dryrun] 幂等/账目/1H只记录/三开关 OK")
+    print("[selftest-dryrun] 幂等/账目/多周期执行30M只记录/三开关 OK")
     print("SELFTEST DRYRUN OK")
 
 

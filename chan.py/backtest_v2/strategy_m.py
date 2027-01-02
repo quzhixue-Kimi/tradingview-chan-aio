@@ -261,14 +261,14 @@ def run_m_ma60(code, timeframe, df, events=None):
         if in_pos:
             exit_reason = None
             if dc_edge:
-                exit_reason = "exit_death_cross"
+                exit_reason = "exit_death_cross_mtf"
             elif i in down_cand and blue_lower[i] < yellow_lower[i]:
-                exit_reason = "exit_down_virtual_blue_below"
+                exit_reason = "exit_down_virtual_blue_below_mtf"
             elif (anchor_idx is not None
                     and anchor_idx + FRACTAL_OFFSET <= i
                     <= anchor_idx + STOP_WINDOW_END
                     and stop_px is not None and close < stop_px):
-                exit_reason = "stop_window_low"
+                exit_reason = "stop_window_low_mtf"
             if exit_reason:
                 emit("sell", i, exit_reason)
                 in_pos = False
@@ -298,8 +298,8 @@ def run_m_ma60(code, timeframe, df, events=None):
                 anchor_time=str(df.loc[appearance_idx, "time"]),
                 anchor_price=float(df.loc[appearance_idx, "close"]),
                 structure_stop=stop_px,
-                reason="bottom_fractal_virtualbi_nowindow_survive1_yang_blue",
-                event_key=(f"{GROUP}|bottom_fractal_virtualbi_nowindow_survive1_yang_blue|"
+                reason="bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf",
+                event_key=(f"{GROUP}|bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf|"
                            f"{df.loc[anchor_idx, 'time']}")))
             in_pos = True
             warn_seen = set()
