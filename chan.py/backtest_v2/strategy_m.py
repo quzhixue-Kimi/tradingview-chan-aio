@@ -30,7 +30,10 @@
 - 预警只记录不离场：持仓中向下笔确认、收盘首次跌破蓝梯子下边缘、
   神奇九转上涨计数（indicators_api._calc_td9_labels 同口径）到 7
   （只保留 7，去掉 8/9）、顶分型中1锚点+2..+4 窗口内向下虚笔
-  candidate 首次出现，每段持仓每类只记首次。
+  candidate 首次出现，同一 cycle 内反复记（同根同类不重复）。
+- cycle：蓝整体在黄上方金叉边沿（blue_lower>yellow_upper）开始，
+  严定义死叉（blue_upper<yellow_lower）结束；cycle_id=股票|周期|金叉起始时间，
+  同一 cycle 内入场/离场/预警同一 cycle_id，中途跌回黄内再金叉不换 cycle。
 
 成交仍走 dry-run / broker 统一口径（信号根收盘确认、次一交易日开盘）。
 3m 虚笔预警是另一条线，逻辑与定义不在本文件、未改。
@@ -199,6 +202,27 @@ def _td_up_counts(df: pd.DataFrame) -> list[int]:
     return out
 
 
+def _cycle_ids(code, tf, df, data) -> list:
+    """每根 K 线所属 cycle_id（无 cycle 为空串）。
+
+    金叉边沿开始、严定义死叉根归属结束的 cycle 且其后关闭；
+    cycle 内跌回黄内再金叉不新建。"""
+    blue_upper = data["blue_upper"].astype(float).tolist()
+    blue_lower = data["blue_lower"].astype(float).tolist()
+    yellow_upper = data["yellow_upper"].astype(float).tolist()
+    yellow_lower = data["yellow_lower"].astype(float).tolist()
+    out, cur, prev_golden = [], "", False
+    for i in range(len(df)):
+        golden = blue_lower[i] > yellow_upper[i]
+        if golden and not prev_golden and not cur:
+            cur = f"{code}|{tf}|{df.loc[i, 'time']}"
+        out.append(cur)
+        if cur and blue_upper[i] < yellow_lower[i]:
+            cur = ""
+        prev_golden = golden
+    return out
+
+
 def run_m_ma60(code, timeframe, df, events=None):
     """返回 (signals, warnings, vetoed)。
 
@@ -218,6 +242,7 @@ def run_m_ma60(code, timeframe, df, events=None):
     down_cand = _down_candidate_triggers(events)
     top_warn = _top_fractal_warn_triggers(df, tops, down_cand)
     td = _td_up_counts(df)
+    cycle_ids = _cycle_ids(code, tf, df, data)
 
     blue_upper = data["blue_upper"].astype(float).tolist()
     blue_lower = data["blue_lower"].astype(float).tolist()
@@ -231,7 +256,6 @@ def run_m_ma60(code, timeframe, df, events=None):
     stop_px = None
     prev_below_blue = False
     prev_dc_below = bool(len(df) > 1 and blue_upper[1] < yellow_lower[1])
-    warn_seen: set = set()
 
     def emit(action, idx, reason, stop=None, key=""):
         signals.append(Signal(
@@ -239,16 +263,15 @@ def run_m_ma60(code, timeframe, df, events=None):
             confirm_idx=idx, confirm_time=str(df.loc[idx, "time"]),
             anchor_idx=idx, anchor_time=str(df.loc[idx, "time"]),
             anchor_price=float(df.loc[idx, "close"]),
-            structure_stop=stop, reason=reason,
+            structure_stop=stop, reason=reason, cycle_id=cycle_ids[idx],
             event_key=key or f"{GROUP}|{reason}|{df.loc[idx, 'time']}"))
 
     def warn(idx, reason):
-        if reason in warn_seen:
-            return
-        warn_seen.add(reason)
+        # cycle 内反复记；同根同类由调用处每类至多触发一次保证不重复
         warnings.append({
             "confirm_idx": idx, "confirm_time": str(df.loc[idx, "time"]),
             "reason": reason, "reference_price": float(df.loc[idx, "close"]),
+            "cycle_id": cycle_ids[idx],
             "event_key": f"{GROUP}|{reason}|{df.loc[idx, 'time']}",
         })
 
@@ -299,8 +322,8 @@ def run_m_ma60(code, timeframe, df, events=None):
                 anchor_price=float(df.loc[appearance_idx, "close"]),
                 structure_stop=stop_px,
                 reason="bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf",
+                cycle_id=cycle_ids[i],
                 event_key=(f"{GROUP}|bottom_fractal_virtualbi_nowindow_survive1_yang_blue_mtf|"
                            f"{df.loc[anchor_idx, 'time']}")))
             in_pos = True
-            warn_seen = set()
     return signals, warnings, []

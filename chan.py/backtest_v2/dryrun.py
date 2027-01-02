@@ -11,7 +11,9 @@
   离场任一触发：严定义死叉（蓝上沿跌破黄下沿边沿）、向下虚笔
   candidate 且蓝下沿在黄下沿下方、止损窗口内破锚点；
   向下笔确认/破蓝梯子下方/神奇九转只留7/顶分型锚点+2..+4窗口内
-  向下虚笔首次出现，只记录预警不离场。
+  向下虚笔首次出现，只记录预警不离场，同一 cycle 内反复记。
+  cycle：蓝整体在黄上方金叉边沿开始、严定义死叉结束，cycle_id=股票|周期|金叉起始时间，
+  入场/离场/预警/成交/持仓同一 cycle_id 落表。
 
 - 周期：1H/2H/4H 三周期各自独立执行买入卖出（独立持仓/信号/成交，
   表以 timeframe 字段区分 level），30M 只记录不成交；15 只默认名单；
@@ -90,6 +92,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
                 "veto_reason": None, "reference_price": sig.anchor_price,
                 "stop_price": sig.structure_stop, "status": status,
                 "event_key": sig.event_key, "confirm_time": sig.confirm_time,
+                "cycle_id": getattr(sig, "cycle_id", "") or None,
             })
             if sid is None:
                 stats["duplicates"] += 1
@@ -106,6 +109,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
                 "veto_reason": None, "reference_price": w["reference_price"],
                 "stop_price": None, "status": "recorded",
                 "event_key": w["event_key"], "confirm_time": w["confirm_time"],
+                "cycle_id": w.get("cycle_id") or None,
             })
             if sid is None:
                 stats["duplicates"] += 1
@@ -121,7 +125,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
                 "reference_price": rec["anchor_price"], "stop_price": None,
                 "status": "vetoed",
                 "event_key": rec["event_key"],
-                "confirm_time": rec["confirm_time"],
+                "confirm_time": rec["confirm_time"], "cycle_id": rec.get("cycle_id"),
             })
             if sid is None:
                 stats["duplicates"] += 1
@@ -189,6 +193,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
                 "trade_time": str(bar["time"]), "fee": fee,
                 "realized_pnl": None, "exit_reason": None,
                 "idempotency_key": f"dryrun|{sig['id']}|buy",
+                "cycle_id": sig.get("cycle_id"),
             })
             if tid is not None:
                 store.upsert_position({
@@ -196,6 +201,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
                     "cost_price": price, "entry_signal_id": sig["id"],
                     "stop_price": stop_price,
                     "entry_date": str(bar["time"])[:10],
+                    "cycle_id": sig.get("cycle_id"),
                 })
                 stats["executed"] += 1
             store.update_signal_status(sig["id"], "executed")
@@ -215,6 +221,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
                 "realized_pnl": realized,
                 "exit_reason": sig.get("reason") or "signal_sell",
                 "idempotency_key": f"dryrun|{sig['id']}|sell",
+                "cycle_id": sig.get("cycle_id") or pos.get("cycle_id"),
             })
             if tid is not None:
                 store.delete_position(code, tf)
@@ -259,6 +266,7 @@ def check_stop_loss(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             "stop_price": float(pos["stop_price"]) if pos.get("stop_price") else None,
             "status": "pending", "event_key": last_sell.event_key,
             "confirm_time": last_sell.confirm_time,
+            "cycle_id": getattr(last_sell, "cycle_id", "") or pos.get("cycle_id"),
         })
         if sid is not None:
             created += 1
@@ -284,6 +292,7 @@ def update_pnl(store, bars_by_key: dict, target_date: str) -> int:
             "floating_pnl": floating,
             "cumulative_realized_pnl": store.cumulative_realized(
                 pos["code"], pos["timeframe"]),
+            "cycle_id": pos.get("cycle_id"),
         })
         n += 1
     return n
@@ -313,7 +322,8 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict,
             lines.append(f"{s['code']} {s['timeframe']} {s['direction']} "
                          f"{s['status']} {s.get('reason') or ''}"
                          f"{' ' + ct_str if ct_str else ''}"
-                         f"{' 否决:' + s['veto_reason'] if s.get('veto_reason') else ''}")
+                         f"{' 否决:' + s['veto_reason'] if s.get('veto_reason') else ''}"
+                         f"{' cycle=' + s['cycle_id'] if s.get('cycle_id') else ''}")
     if trades:
         lines.append("— 成交 —")
         for t in trades:
@@ -325,7 +335,8 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict,
     for p in positions:
         lines.append(f"{p['code']} {p['timeframe']} {p['quantity']}股 "
                      f"成本 {float(p['cost_price']):.2f} 止损 {float(p['stop_price'] or 0):.2f} "
-                     f"入场 {p['entry_date']}")
+                     f"入场 {p['entry_date']}"
+                     f"{' cycle=' + p['cycle_id'] if p.get('cycle_id') else ''}")
     if vetoed:
         lines.append(f"否决 {len(vetoed)} 个。")
     if scan_stats.get("legacy_expired"):

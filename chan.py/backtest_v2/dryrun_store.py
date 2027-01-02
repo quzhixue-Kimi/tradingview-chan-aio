@@ -85,6 +85,17 @@ class PgStore:
         self.engine = create_engine(url, pool_pre_ping=True, future=True,
                                     connect_args={"connect_timeout": 5,
                                                   "prepare_threshold": None})
+        self._ensure_cycle_columns()
+
+    def _ensure_cycle_columns(self):
+        """cycle_id 可空列自动迁移（本地库）；云端同步目标表须同步加列，
+        迁移 SQL：ALTER TABLE public.<表> ADD COLUMN IF NOT EXISTS cycle_id text;
+        表为 signal_log/dryrun_trades/dryrun_positions/dryrun_pnl_daily。"""
+        for table in ("signal_log", "dryrun_trades",
+                      "dryrun_positions", "dryrun_pnl_daily"):
+            self._exec(
+                f"ALTER TABLE public.{table} "
+                "ADD COLUMN IF NOT EXISTS cycle_id text", {})
 
     def _exec(self, sql: str, params: dict):
         from sqlalchemy import text
@@ -101,11 +112,11 @@ class PgStore:
         rows = self._exec(
             """INSERT INTO public.signal_log
                (signal_date,code,timeframe,direction,reason,veto_reason,
-                reference_price,stop_price,status,event_key,confirm_time)
+                reference_price,stop_price,status,event_key,confirm_time,cycle_id)
                VALUES (:signal_date,:code,:timeframe,:direction,:reason,:veto_reason,
-                :reference_price,:stop_price,:status,:event_key,:confirm_time)
+                :reference_price,:stop_price,:status,:event_key,:confirm_time,:cycle_id)
                ON CONFLICT (signal_date,code,timeframe,direction,event_key)
-               DO NOTHING RETURNING id""", row)
+               DO NOTHING RETURNING id""", {"cycle_id": None, **row})
         return rows[0]["id"] if rows else None
 
     def update_signal_status(self, signal_id: int, status: str):
@@ -120,23 +131,25 @@ class PgStore:
         rows = self._exec(
             """INSERT INTO public.dryrun_trades
                (signal_id,code,timeframe,direction,quantity,price,trade_time,
-                fee,realized_pnl,exit_reason,idempotency_key)
+                fee,realized_pnl,exit_reason,idempotency_key,cycle_id)
                VALUES (:signal_id,:code,:timeframe,:direction,:quantity,:price,
-                :trade_time,:fee,:realized_pnl,:exit_reason,:idempotency_key)
-               ON CONFLICT (idempotency_key) DO NOTHING RETURNING id""", row)
+                :trade_time,:fee,:realized_pnl,:exit_reason,:idempotency_key,:cycle_id)
+               ON CONFLICT (idempotency_key) DO NOTHING RETURNING id""",
+            {"cycle_id": None, **row})
         return rows[0]["id"] if rows else None
 
     def upsert_position(self, row: dict):
         self._exec(
             """INSERT INTO public.dryrun_positions
-               (code,timeframe,quantity,cost_price,entry_signal_id,stop_price,entry_date)
+               (code,timeframe,quantity,cost_price,entry_signal_id,stop_price,entry_date,cycle_id)
                VALUES (:code,:timeframe,:quantity,:cost_price,:entry_signal_id,
-                :stop_price,:entry_date)
+                :stop_price,:entry_date,:cycle_id)
                ON CONFLICT (code,timeframe) DO UPDATE SET
                 quantity=EXCLUDED.quantity, cost_price=EXCLUDED.cost_price,
                 entry_signal_id=EXCLUDED.entry_signal_id,
                 stop_price=EXCLUDED.stop_price, entry_date=EXCLUDED.entry_date,
-                updated_at=now()""", row)
+                cycle_id=EXCLUDED.cycle_id,
+                updated_at=now()""", {"cycle_id": None, **row})
 
     def delete_position(self, code: str, timeframe: str):
         self._exec("DELETE FROM public.dryrun_positions WHERE code=:c AND timeframe=:t",
@@ -154,13 +167,14 @@ class PgStore:
     def upsert_pnl(self, row: dict):
         self._exec(
             """INSERT INTO public.dryrun_pnl_daily
-               (pnl_date,code,timeframe,close_price,floating_pnl,cumulative_realized_pnl)
+               (pnl_date,code,timeframe,close_price,floating_pnl,cumulative_realized_pnl,cycle_id)
                VALUES (:pnl_date,:code,:timeframe,:close_price,:floating_pnl,
-                :cumulative_realized_pnl)
+                :cumulative_realized_pnl,:cycle_id)
                ON CONFLICT (pnl_date,code,timeframe) DO UPDATE SET
                 close_price=EXCLUDED.close_price,
                 floating_pnl=EXCLUDED.floating_pnl,
-                cumulative_realized_pnl=EXCLUDED.cumulative_realized_pnl""", row)
+                cumulative_realized_pnl=EXCLUDED.cumulative_realized_pnl,
+                cycle_id=EXCLUDED.cycle_id""", {"cycle_id": None, **row})
 
     def cumulative_realized(self, code: str, timeframe: str) -> float:
         rows = self._query(

@@ -80,6 +80,7 @@ class Signal:
     env_grade: str = ""
     quality_grade: str = ""
     quality_reason: str = ""
+    cycle_id: str = ""
 
     def to_row(self) -> dict[str, Any]:
         return asdict(self)
